@@ -18,11 +18,21 @@ interface WorkerTask {
   feedbackInput: string;
 }
 
+interface GeneratedArtifact {
+  name: string;
+  rel_path: string;
+  size_bytes: number;
+  verified: boolean;
+  kind: "glb" | "blend" | "code";
+}
+
 interface DeployResult {
   success: boolean;
   message: string;
   failed_agent?: string | null;
   error_log?: string | null;
+  output_dir: string;
+  artifacts: GeneratedArtifact[];
 }
 
 const AGENT_LABELS: Record<AgentType, string> = {
@@ -41,9 +51,8 @@ function App() {
     chatgpt: false,
     claude: false,
   });
-  const [windowSize, setWindowSize] = useState({ width: window.innerWidth, height: window.innerHeight });
   const [status, setStatus] = useState("Ready · Local Vault Active");
-  const [stepStage, setStepStage] = useState<"idle" | "planning" | "coding" | "deploying" | "done">("idle");
+  const [stepStage, setStepStage] = useState<"idle" | "planning" | "coding" | "deploying" | "done" | "error">("idle");
 
   const [commander, setCommander] = useState<AgentType>("gemini");
   const [commanderSelfWork, setCommanderSelfWork] = useState(true);
@@ -55,9 +64,14 @@ function App() {
 
   const [commanderPlanLog, setCommanderPlanLog] = useState("목표를 입력하면 총괄 AI의 아키텍처 설계 및 분배 로그가 표시됩니다.");
   const [workerTasks, setWorkerTasks] = useState<WorkerTask[]>([]);
+  const [deployArtifacts, setDeployArtifacts] = useState<GeneratedArtifact[]>([]);
+  const [outputDir, setOutputDir] = useState<string>("");
+  const [deployErrorLog, setDeployErrorLog] = useState<string | null>(null);
+
   const [isRunning, setIsRunning] = useState(false);
   const [copiedAgent, setCopiedAgent] = useState<string | null>(null);
 
+  const runIdRef = useRef(0);
   const latestOutputsRef = useRef<Record<AgentType, string>>({
     gemini: "",
     chatgpt: "",
@@ -90,12 +104,10 @@ function App() {
     }
   }
 
-  async function focusAuthModal(target: AgentType | null) {
+  async function openAuthWindow(target: AgentType | null) {
     try {
       const res = await invoke<string>("focus_single_agent_webview", {
         targetAgent: target,
-        width: window.innerWidth,
-        height: window.innerHeight,
       });
       setAuthModalAgent(target);
       setStatus(res);
@@ -103,7 +115,7 @@ function App() {
         setTimeout(refreshAuthStatus, 400);
       }
     } catch (err) {
-      setStatus(String(err));
+      setStatus(`인증 창 오류: ${err}`);
     }
   }
 
@@ -128,7 +140,7 @@ function App() {
   }
 
   useEffect(() => {
-    focusAuthModal(null);
+    openAuthWindow(null);
     const initialCheck = setTimeout(refreshAuthStatus, 2500);
     const periodicCheck = setInterval(refreshAuthStatus, 8000);
 
@@ -136,32 +148,19 @@ function App() {
       if (e.key === "Escape") {
         setAuthModalAgent((current) => {
           if (current) {
-            focusAuthModal(null);
+            openAuthWindow(null);
           }
           return null;
         });
       }
     };
 
-    const handleResize = () => {
-      setWindowSize({ width: window.innerWidth, height: window.innerHeight });
-      setAuthModalAgent((current) => {
-        if (current) {
-          invoke("focus_single_agent_webview", {
-            targetAgent: current,
-            width: window.innerWidth,
-            height: window.innerHeight,
-          });
-        }
-        return current;
-      });
-    };
-
     window.addEventListener("keydown", handleKeyDown);
-    window.addEventListener("resize", handleResize);
 
     const unlistenClose = listen("close-auth-modal", () => {
-      focusAuthModal(null);
+      setAuthModalAgent(null);
+      setStatus("Ready · Local Vault Active");
+      setTimeout(refreshAuthStatus, 400);
     });
 
     const unlistenAuth = listen<string>("agent-auth-status", (event) => {
@@ -196,7 +195,6 @@ function App() {
       clearTimeout(initialCheck);
       clearInterval(periodicCheck);
       window.removeEventListener("keydown", handleKeyDown);
-      window.removeEventListener("resize", handleResize);
       unlistenClose.then((fn) => fn());
       unlistenAuth.then((fn) => fn());
       unlistenOutput.then((fn) => fn());
@@ -206,18 +204,24 @@ function App() {
   function handleToggleSingleAuth(agent: AgentType) {
     if (isRunning) return;
     if (authModalAgent === agent) {
-      focusAuthModal(null);
+      openAuthWindow(null);
     } else {
-      focusAuthModal(agent);
+      openAuthWindow(agent);
     }
   }
 
-  async function waitForAgentCompletion(agent: AgentType, baselineText: string): Promise<string> {
+  async function waitForAgentCompletion(
+    agent: AgentType,
+    baselineText: string,
+    activeRunId: number
+  ): Promise<string> {
     let lastSnapshot = baselineText;
     let stableCount = 0;
 
-    for (let attempt = 0; attempt < 40; attempt++) {
-      if (stopRef.current) break;
+    for (let attempt = 0; attempt < 45; attempt++) {
+      if (stopRef.current || runIdRef.current !== activeRunId) {
+        throw new Error("작업이 사용자에 의해 중단되었습니다.");
+      }
       await new Promise((r) => setTimeout(r, 2000));
 
       await invoke("sync_ai_outputs", { targetAgent: agent });
@@ -234,7 +238,8 @@ function App() {
         }
       }
     }
-    return latestOutputsRef.current[agent] || "";
+
+    throw new Error(`${AGENT_LABELS[agent]} 응답 시간 초과 (90초). 로그인 상태나 네트워크를 확인하세요.`);
   }
 
   function analyzeCommanderResponse(
@@ -277,11 +282,19 @@ function App() {
     };
   }
 
-  async function runAutoDeploy(currentMission: string, tasks: WorkerTask[], retryCount = 0) {
+  async function runAutoDeploy(
+    currentMission: string,
+    tasks: WorkerTask[],
+    activeRunId: number,
+    retryCount = 0
+  ) {
+    if (stopRef.current || runIdRef.current !== activeRunId) return;
+
     setStepStage("deploying");
+    setDeployErrorLog(null);
     setStatus(
       retryCount === 0
-        ? "산출물 백그라운드 무결성 검증 및 로컬 배포 중..."
+        ? "산출물 보안 검증 · GLB 추출 및 무결성 증명 중..."
         : `자동 복구 재검증 중 (${retryCount}/2회)...`
     );
 
@@ -291,6 +304,9 @@ function App() {
       outputs: payload,
     });
 
+    setOutputDir(deployRes.output_dir);
+    setDeployArtifacts(deployRes.artifacts || []);
+
     if (!deployRes.success && deployRes.failed_agent && deployRes.error_log && retryCount < 2 && !stopRef.current) {
       const targetAgent = deployRes.failed_agent as AgentType;
       const targetTask = tasks.find((t) => t.agent === targetAgent);
@@ -299,7 +315,7 @@ function App() {
         setStepStage("coding");
         phaseRef.current = "coding";
         setStatus(
-          `[자가 복구 ${retryCount + 1}/2] ${AGENT_LABELS[targetAgent]} 실행 오류 감지 → 자동 코드 수정 지시 중...`
+          `[자가 복구 ${retryCount + 1}/2] ${AGENT_LABELS[targetAgent]} 오류 감지 → 자동 코드 수정 중...`
         );
 
         setWorkerTasks((prev) =>
@@ -319,22 +335,29 @@ function App() {
 
         await invoke("execute_custom_step", {
           agent: targetAgent,
-          roleInstruction: `방금 작성한 코드를 로컬 실행 환경에서 테스트한 결과 아래 런타임/문법 오류가 발생했다. 원인을 분석해 오류가 완전히 해결된 전체 코드 블록(\`\`\`)만 다시 출력하라. 설명은 생략한다.`,
+          roleInstruction: `방금 작성한 코드를 로컬 검증 환경에서 실행한 결과 아래 오류가 발생했다. 원인을 분석해 오류가 완전히 해결된 전체 코드 블록(\`\`\`)만 다시 출력하라. 설명은 생략한다.`,
           mission: `[발생한 에러 로그]\n${deployRes.error_log}`,
           previousOutput: targetTask.output,
         });
 
-        const fixedCode = await waitForAgentCompletion(targetAgent, baseline);
+        const fixedCode = await waitForAgentCompletion(targetAgent, baseline, activeRunId);
         const updatedTasks = tasks.map((t) =>
           t.agent === targetAgent ? { ...t, output: fixedCode } : t
         );
         setWorkerTasks(updatedTasks);
 
-        if (!stopRef.current) {
-          await runAutoDeploy(currentMission, updatedTasks, retryCount + 1);
+        if (!stopRef.current && runIdRef.current === activeRunId) {
+          await runAutoDeploy(currentMission, updatedTasks, activeRunId, retryCount + 1);
         }
         return;
       }
+    }
+
+    if (!deployRes.success) {
+      setStepStage("error");
+      setDeployErrorLog(deployRes.error_log || deployRes.message);
+      setStatus(`배포 실패: ${deployRes.message}`);
+      return;
     }
 
     setStatus(deployRes.message);
@@ -348,7 +371,7 @@ function App() {
     }
 
     if (authModalAgent) {
-      await focusAuthModal(null);
+      await openAuthWindow(null);
     }
 
     const otherWorkers = ALL_AGENTS.filter(
@@ -363,6 +386,8 @@ function App() {
       return;
     }
 
+    const currentRunId = Date.now();
+    runIdRef.current = currentRunId;
     stopRef.current = false;
     setIsRunning(true);
     phaseRef.current = "planning";
@@ -370,6 +395,9 @@ function App() {
 
     setCommanderPlanLog(`[${AGENT_LABELS[commander]}] 작업 분석 및 실행 전략 수립 중...`);
     setWorkerTasks([]);
+    setDeployArtifacts([]);
+    setOutputDir("");
+    setDeployErrorLog(null);
 
     try {
       await invoke("sync_ai_outputs", { targetAgent: commander });
@@ -384,6 +412,7 @@ function App() {
 
 [경우 A: 단순하거나 단일 파일로 끝나는 작업일 때 -> 혼자 즉시 해결]
 - 분배 JSON을 만들지 말고, 바로 실행 가능한 완성된 코드 블록(\`\`\`)만 작성하고 답변을 끝내라.
+- 3D 모델링 요청이면 반드시 'import bpy'를 포함한 Blender Python 코드만 작성하라.
 - ${fileRule}
 
 [경우 B: 3D 모델링 + 코드가 동시에 필요하거나 여러 모듈로 나뉘는 복합 작업일 때 -> 팀 분배]
@@ -410,15 +439,15 @@ function App() {
         previousOutput: null,
       });
 
-      const firstResult = await waitForAgentCompletion(commander, cmdBaseline);
+      const firstResult = await waitForAgentCompletion(commander, cmdBaseline, currentRunId);
       setCommanderPlanLog(firstResult);
-      if (stopRef.current) return;
+      if (stopRef.current || runIdRef.current !== currentRunId) return;
 
       const decision = analyzeCommanderResponse(firstResult, participants);
 
       if (decision.isSolo) {
         setWorkerTasks(decision.tasks);
-        await runAutoDeploy(mission, decision.tasks);
+        await runAutoDeploy(mission, decision.tasks, currentRunId);
         return;
       }
 
@@ -429,7 +458,7 @@ function App() {
       const completedTasks = [...decision.tasks];
 
       for (let i = 0; i < completedTasks.length; i++) {
-        if (stopRef.current) break;
+        if (stopRef.current || runIdRef.current !== currentRunId) break;
         const task = completedTasks[i];
 
         setStatus(
@@ -452,16 +481,17 @@ function App() {
           previousOutput: null,
         });
 
-        const finalCode = await waitForAgentCompletion(task.agent, workerBaseline);
+        const finalCode = await waitForAgentCompletion(task.agent, workerBaseline, currentRunId);
         completedTasks[i] = { ...task, output: finalCode };
       }
 
-      if (!stopRef.current) {
-        await runAutoDeploy(mission, completedTasks);
+      if (!stopRef.current && runIdRef.current === currentRunId) {
+        await runAutoDeploy(mission, completedTasks, currentRunId);
       }
-    } catch (err) {
-      setStatus(`오류 발생: ${err}`);
-      setStepStage("idle");
+    } catch (err: any) {
+      setStatus(`실패: ${err?.message || err}`);
+      setStepStage("error");
+      setDeployErrorLog(String(err?.message || err));
     } finally {
       phaseRef.current = "idle";
       setIsRunning(false);
@@ -473,6 +503,8 @@ function App() {
     if (!task || !task.feedbackInput.trim()) return;
 
     const feedbackText = task.feedbackInput.trim();
+    const currentRunId = Date.now();
+    runIdRef.current = currentRunId;
     stopRef.current = false;
     setIsRunning(true);
     phaseRef.current = "coding";
@@ -499,17 +531,19 @@ function App() {
         previousOutput: task.output,
       });
 
-      const updatedCode = await waitForAgentCompletion(targetAgent, baseline);
+      const updatedCode = await waitForAgentCompletion(targetAgent, baseline, currentRunId);
       const updatedTasks = workerTasks.map((t) =>
         t.agent === targetAgent ? { ...t, output: updatedCode, feedbackInput: "" } : t
       );
       setWorkerTasks(updatedTasks);
 
-      if (!stopRef.current) {
-        await runAutoDeploy(mission, updatedTasks);
+      if (!stopRef.current && runIdRef.current === currentRunId) {
+        await runAutoDeploy(mission, updatedTasks, currentRunId);
       }
-    } catch (err) {
-      setStatus(`수정 오류: ${err}`);
+    } catch (err: any) {
+      setStatus(`수정 실패: ${err?.message || err}`);
+      setStepStage("error");
+      setDeployErrorLog(String(err?.message || err));
     } finally {
       phaseRef.current = "idle";
       setIsRunning(false);
@@ -518,6 +552,7 @@ function App() {
 
   function handleStop() {
     stopRef.current = true;
+    runIdRef.current = 0;
     phaseRef.current = "idle";
     setIsRunning(false);
     setStepStage("idle");
@@ -530,13 +565,8 @@ function App() {
     setTimeout(() => setCopiedAgent(null), 1500);
   }
 
-  const modalW = Math.min(Math.max(windowSize.width * 0.46, 460), 580);
-  const totalModalH = Math.min(Math.max(windowSize.height - 120, 500), 720);
-  const modalTop = Math.max((windowSize.height - totalModalH) / 2, 60);
-
   return (
     <div className="app-shell">
-      {/* 프레임리스 올블랙 타이틀바 */}
       <header className="topbar">
         <div className="brand-group">
           <div className="brand-logo">
@@ -544,8 +574,17 @@ function App() {
             TRIDUO
           </div>
           <div className={`status-pill ${isRunning ? "active" : ""}`}>
-            <span className="pulse-dot" />
-            <span>{status}</span>
+            <span
+              className="pulse-dot"
+              style={
+                stepStage === "error"
+                  ? { backgroundColor: "#f43f5e", boxShadow: "0 0 8px #f43f5e" }
+                  : stepStage === "done"
+                  ? { backgroundColor: "#10b981", boxShadow: "0 0 8px #10b981" }
+                  : undefined
+              }
+            />
+            <span style={stepStage === "error" ? { color: "#fda4af" } : undefined}>{status}</span>
           </div>
         </div>
 
@@ -559,7 +598,6 @@ function App() {
 
           <span style={{ color: "rgba(255,255,255,0.08)" }}>|</span>
 
-          {/* 실제 로그인 상태가 반영되는 LED 배지 */}
           {ALL_AGENTS.map((agent) => {
             const isOpen = authModalAgent === agent;
             const connected = authConnected[agent];
@@ -634,78 +672,6 @@ function App() {
         </div>
       </header>
 
-      {/* 단일 인증 모달 백드롭 + 티타늄 프레임 */}
-      {authModalAgent && (
-        <div
-          onClick={() => focusAuthModal(null)}
-          style={{
-            position: "fixed",
-            inset: 0,
-            top: "48px",
-            backgroundColor: "rgba(0, 0, 0, 0.86)",
-            backdropFilter: "blur(8px)",
-            zIndex: 40,
-          }}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            style={{
-              position: "fixed",
-              top: `${modalTop}px`,
-              left: "50%",
-              transform: "translateX(-50%)",
-              width: `${modalW + 2}px`,
-              height: `${totalModalH + 2}px`,
-              backgroundColor: "#09090b",
-              border: "1px solid #27272a",
-              borderRadius: "12px",
-              boxShadow: "0 24px 60px rgba(0, 0, 0, 0.92)",
-              overflow: "hidden",
-              display: "flex",
-              flexDirection: "column",
-            }}
-          >
-            <div
-              style={{
-                height: "44px",
-                minHeight: "44px",
-                padding: "0 14px",
-                backgroundColor: "#0c0c0f",
-                borderBottom: "1px solid #1f1f23",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                fontSize: "12px",
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                <span
-                  style={{
-                    width: "7px",
-                    height: "7px",
-                    borderRadius: "50%",
-                    backgroundColor: authConnected[authModalAgent] ? "#10b981" : "#f59e0b",
-                  }}
-                />
-                <strong style={{ color: "#fafafa", letterSpacing: "0.04em" }}>
-                  {AGENT_LABELS[authModalAgent]}
-                </strong>
-                <span style={{ color: "#71717a" }}>· Isolated Local Vault</span>
-              </div>
-
-              <button
-                className="btn"
-                style={{ padding: "0 10px", height: "24px", fontSize: "11px" }}
-                onClick={() => focusAuthModal(null)}
-              >
-                완료 (ESC)
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* 컨트롤 바 */}
       <div className="control-bar">
         <div className="agent-group">
           <span className="group-label">Commander</span>
@@ -749,26 +715,32 @@ function App() {
         </div>
 
         <div className="pipeline-steps">
-          <span className={`step-badge ${stepStage === "planning" ? "active" : ["coding", "deploying", "done"].includes(stepStage) ? "done" : ""}`}>
+          <span className={`step-badge ${stepStage === "planning" ? "active" : ["coding", "deploying", "done", "error"].includes(stepStage) ? "done" : ""}`}>
             01 · Plan
           </span>
           <span>→</span>
-          <span className={`step-badge ${stepStage === "coding" ? "active" : ["deploying", "done"].includes(stepStage) ? "done" : ""}`}>
+          <span className={`step-badge ${stepStage === "coding" ? "active" : ["deploying", "done", "error"].includes(stepStage) ? "done" : ""}`}>
             02 · Execute
           </span>
           <span>→</span>
-          <span className={`step-badge ${stepStage === "deploying" ? "active" : stepStage === "done" ? "done" : ""}`}>
-            03 · Deploy
+          <span
+            className={`step-badge ${stepStage === "deploying" ? "active" : stepStage === "done" ? "done" : ""}`}
+            style={
+              stepStage === "error"
+                ? { borderColor: "rgba(244, 63, 94, 0.5)", color: "#fda4af", background: "rgba(244, 63, 94, 0.1)" }
+                : undefined
+            }
+          >
+            {stepStage === "error" ? "03 · Failed" : "03 · Verified"}
           </span>
         </div>
       </div>
 
-      {/* 미션 입력 허브 */}
       <div className="mission-box">
         <textarea
           className="mission-input"
           rows={2}
-          placeholder="무엇을 만들까요? 목표를 입력하면 설계부터 코드/3D 모델 생성, 로컬 앱 자동 실행까지 한 번에 완료됩니다. (Enter: 실행 / Shift+Enter: 줄바꿈)"
+          placeholder="무엇을 만들까요? 예: '로블록스용 사이버펑크 드론 3D 모델 만들어줘' -> Blender 빌드 + roblox_asset.glb 자동 추출 및 검증까지 원클릭으로 완료됩니다."
           value={mission}
           onChange={(e) => setMission(e.target.value)}
           onKeyDown={(e) => {
@@ -789,7 +761,6 @@ function App() {
         )}
       </div>
 
-      {/* 워크스페이스 그리드 */}
       <div className="workspace-grid">
         <section className="panel commander-panel">
           <div className="panel-header">
@@ -802,10 +773,80 @@ function App() {
         </section>
 
         <section className="workers-column">
+          {(deployArtifacts.length > 0 || deployErrorLog) && (
+            <div
+              className="worker-card"
+              style={{
+                borderColor: deployErrorLog ? "rgba(244, 63, 94, 0.4)" : "rgba(16, 185, 129, 0.35)",
+              }}
+            >
+              <div className="panel-header">
+                <div className="panel-title">
+                  <span style={{ color: deployErrorLog ? "#fda4af" : "#6ee7b7" }}>
+                    {deployErrorLog ? "VERIFICATION FAILED" : "VERIFIED ARTIFACTS · DEPLOYED"}
+                  </span>
+                  {outputDir && <span className="role-tag">{outputDir}</span>}
+                </div>
+                {outputDir && (
+                  <button
+                    className="btn btn-primary"
+                    style={{ height: "24px", fontSize: "11px" }}
+                    onClick={() => invoke("open_folder_in_explorer", { folderPath: outputDir })}
+                  >
+                    Open Folder
+                  </button>
+                )}
+              </div>
+
+              {deployErrorLog ? (
+                <pre className="code-viewer" style={{ color: "#fda4af", maxHeight: "140px" }}>
+                  {deployErrorLog}
+                </pre>
+              ) : (
+                <div style={{ padding: "10px 14px", display: "flex", flexWrap: "wrap", gap: "8px" }}>
+                  {deployArtifacts.map((art, idx) => (
+                    <div
+                      key={idx}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: "8px",
+                        padding: "6px 10px",
+                        borderRadius: "7px",
+                        backgroundColor: "#111116",
+                        border: "1px solid rgba(255,255,255,0.08)",
+                        fontSize: "12px",
+                      }}
+                    >
+                      <span
+                        style={{
+                          padding: "1px 6px",
+                          borderRadius: "4px",
+                          fontSize: "10px",
+                          fontWeight: 600,
+                          backgroundColor: art.kind === "glb" ? "rgba(16, 185, 129, 0.16)" : "rgba(59, 130, 246, 0.16)",
+                          color: art.kind === "glb" ? "#6ee7b7" : "#93c5fd",
+                        }}
+                      >
+                        {art.kind.toUpperCase()}
+                      </span>
+                      <span style={{ color: "#f4f4f6", fontFamily: "'JetBrains Mono', monospace" }}>
+                        {art.rel_path}
+                      </span>
+                      <span style={{ color: "#71717a", fontSize: "11px" }}>
+                        ({Math.max(1, Math.round(art.size_bytes / 1024))} KB)
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           {workerTasks.length === 0 ? (
             <div className="empty-state">
               <strong style={{ color: "#a1a1aa", fontSize: "13px" }}>Ready to Orchestrate</strong>
-              <span>목표를 입력하고 Run을 누르면 각 AI가 생성한 코드와 3D 스크립트가 이곳에 표시됩니다.</span>
+              <span>Run 한 번으로 Roblox용 .glb 에셋 추출, 문법 검증, 로컬 저장 위치 증명이 이곳에 표시됩니다.</span>
             </div>
           ) : (
             workerTasks.map((task) => {
@@ -838,7 +879,7 @@ function App() {
                     <input
                       className="feedback-input"
                       type="text"
-                      placeholder={`${AGENT_LABELS[task.agent]} 결과물 수정 지시 후 Enter (수정 후 자동 재배포)`}
+                      placeholder={`${AGENT_LABELS[task.agent]} 결과물 수정 지시 후 Enter (수정 후 자동 재검증)`}
                       value={task.feedbackInput}
                       onChange={(e) => {
                         const val = e.target.value;

@@ -3,16 +3,25 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{Emitter, LogicalPosition, LogicalSize, Manager, WebviewBuilder, WebviewUrl};
+use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 #[derive(Serialize, Clone)]
 pub struct AgentOutputPayload {
     pub agent: String,
     pub content: String,
+}
+
+#[derive(Serialize, Clone)]
+pub struct GeneratedArtifact {
+    pub name: String,
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub verified: bool,
+    pub kind: String,
 }
 
 #[derive(Serialize)]
@@ -21,6 +30,8 @@ pub struct DeployResult {
     pub message: String,
     pub failed_agent: Option<String>,
     pub error_log: Option<String>,
+    pub output_dir: String,
+    pub artifacts: Vec<GeneratedArtifact>,
 }
 
 fn get_isolated_profile_dir(agent_label: &str) -> PathBuf {
@@ -30,6 +41,51 @@ fn get_isolated_profile_dir(agent_label: &str) -> PathBuf {
     let dir = base.join("Triduo").join("isolated_sessions").join(agent_label);
     let _ = fs::create_dir_all(&dir);
     dir
+}
+
+fn safe_join_under_base(base_dir: &Path, rel_str: &str) -> Option<PathBuf> {
+    let cleaned = rel_str.trim().replace('\\', "/");
+    if cleaned.is_empty() || cleaned.starts_with('/') || cleaned.contains(':') {
+        return None;
+    }
+    let mut safe_rel = PathBuf::new();
+    for comp in Path::new(&cleaned).components() {
+        match comp {
+            Component::Normal(os_str) => safe_rel.push(os_str),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if safe_rel.as_os_str().is_empty() {
+        None
+    } else {
+        Some(base_dir.join(safe_rel))
+    }
+}
+
+fn check_blender_script_safety(code: &str) -> Option<String> {
+    let forbidden_tokens = [
+        "os.system",
+        "os.popen",
+        "os.remove",
+        "os.unlink",
+        "shutil.rmtree",
+        "subprocess",
+        "socket",
+        "urllib",
+        "requests",
+        "http.client",
+        "__import__",
+    ];
+    for token in forbidden_tokens {
+        if code.contains(token) {
+            return Some(format!(
+                "보안 정책 차단: Blender 3D 스크립트에서 허용되지 않는 모듈/함수('{}')가 감지되었습니다.",
+                token
+            ));
+        }
+    }
+    None
 }
 
 fn find_blender_executable() -> Option<PathBuf> {
@@ -53,6 +109,19 @@ fn find_blender_executable() -> Option<PathBuf> {
     }
 
     None
+}
+
+#[tauri::command]
+fn open_folder_in_explorer(folder_path: String) -> Result<String, String> {
+    let path = PathBuf::from(&folder_path);
+    if !path.exists() {
+        return Err("해당 폴더가 존재하지 않습니다.".to_string());
+    }
+    Command::new("explorer")
+        .arg(&path)
+        .spawn()
+        .map(|_| "폴더 열기 완료".to_string())
+        .map_err(|e| format!("탐색기 실행 실패: {}", e))
 }
 
 #[tauri::command]
@@ -87,7 +156,7 @@ async fn clear_agent_sessions(app: tauri::AppHandle) -> Result<String, String> {
     ];
 
     for (label, url) in targets {
-        if let Some(wv) = app.get_webview(label) {
+        if let Some(wv) = app.get_webview_window(label) {
             let _ = wv.clear_all_browsing_data();
             let _ = wv.eval("localStorage.clear(); sessionStorage.clear();");
             if let Ok(parsed_url) = url.parse() {
@@ -102,7 +171,7 @@ async fn clear_agent_sessions(app: tauri::AppHandle) -> Result<String, String> {
 async fn check_auth_status(app: tauri::AppHandle) -> Result<String, String> {
     for agent in ["gemini", "chatgpt", "claude"] {
         let label = format!("webview-{}", agent);
-        if let Some(wv) = app.get_webview(&label) {
+        if let Some(wv) = app.get_webview_window(&label) {
             let script = format!(
                 r#"
                 (function() {{
@@ -202,10 +271,12 @@ fn auto_deploy_outputs(mission: String, outputs: Vec<(String, String)>) -> Resul
         .unwrap_or_else(|_| env::temp_dir().join("Triduo_Projects").join(&folder_name));
 
     fs::create_dir_all(&base_dir).map_err(|e| format!("작업 폴더 생성 실패: {}", e))?;
+    let base_dir_str = base_dir.to_string_lossy().to_string();
 
     let mut code_files_count = 0;
     let mut blender_script_info: Option<(String, String)> = None;
-    let mut generated_files: Vec<(String, PathBuf, String)> = Vec::new();
+    let mut generated_files: Vec<(String, PathBuf, String, String)> = Vec::new();
+    let mut artifacts: Vec<GeneratedArtifact> = Vec::new();
 
     for (agent_name, raw_text) in &outputs {
         let mut rest = raw_text.as_str();
@@ -240,8 +311,11 @@ fn auto_deploy_outputs(mission: String, outputs: Vec<(String, String)>) -> Resul
                     }
 
                     let custom_rel_path = extract_file_path_hint(before_block, &extracted);
-                    let target_file = if let Some(rel) = custom_rel_path {
-                        base_dir.join(rel)
+                    let target_file = if let Some(ref rel) = custom_rel_path {
+                        safe_join_under_base(&base_dir, rel).unwrap_or_else(|| {
+                            let ext = detect_extension(&first_line_lang, raw_text, &extracted);
+                            base_dir.join(format!("{}_{}.{}", agent_name.to_lowercase(), block_idx, ext))
+                        })
                     } else {
                         let ext = detect_extension(&first_line_lang, raw_text, &extracted);
                         base_dir.join(format!("{}_{}.{}", agent_name.to_lowercase(), block_idx, ext))
@@ -253,13 +327,19 @@ fn auto_deploy_outputs(mission: String, outputs: Vec<(String, String)>) -> Resul
                     fs::write(&target_file, &extracted).map_err(|e| format!("파일 저장 실패: {}", e))?;
                     code_files_count += 1;
 
+                    let rel_display = target_file
+                        .strip_prefix(&base_dir)
+                        .unwrap_or(&target_file)
+                        .to_string_lossy()
+                        .to_string();
+
                     if !is_blender {
                         let ext = target_file
                             .extension()
                             .and_then(|e| e.to_str())
                             .unwrap_or("txt")
                             .to_lowercase();
-                        generated_files.push((agent_name.clone(), target_file, ext));
+                        generated_files.push((agent_name.clone(), target_file, rel_display, ext));
                     }
                 }
 
@@ -270,28 +350,52 @@ fn auto_deploy_outputs(mission: String, outputs: Vec<(String, String)>) -> Resul
         }
     }
 
-    for (owner_agent, file_path, ext) in &generated_files {
+    for (owner_agent, file_path, rel_display, ext) in &generated_files {
         if let Some(err_msg) = verify_non_blender_file(file_path, ext) {
             return Ok(DeployResult {
                 success: false,
-                message: format!(
-                    "코드 문법 오류 감지 ({} · {}) -> 자동 복구 시작",
-                    owner_agent.to_uppercase(),
-                    file_path.file_name().unwrap_or_default().to_string_lossy()
-                ),
+                message: format!("문법 오류 감지 ({} · {})", owner_agent.to_uppercase(), rel_display),
                 failed_agent: Some(owner_agent.clone()),
                 error_log: Some(err_msg),
+                output_dir: base_dir_str,
+                artifacts,
             });
         }
+        let size = fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
+        artifacts.push(GeneratedArtifact {
+            name: file_path.file_name().unwrap_or_default().to_string_lossy().to_string(),
+            rel_path: rel_display.clone(),
+            size_bytes: size,
+            verified: true,
+            kind: "code".to_string(),
+        });
     }
 
     let mut actions_done: Vec<String> = Vec::new();
 
     if let Some((bpy_agent, mut bpy_code)) = blender_script_info {
+        if let Some(sec_err) = check_blender_script_safety(&bpy_code) {
+            return Ok(DeployResult {
+                success: false,
+                message: "Blender 스크립트 보안 정책 위반 차단".to_string(),
+                failed_agent: Some(bpy_agent),
+                error_log: Some(sec_err),
+                output_dir: base_dir_str,
+                artifacts,
+            });
+        }
+
         bpy_code = bpy_code.replace("bpy.ops.wm.read_factory_settings", "# disabled: read_factory_settings");
         let script_path = base_dir.join("auto_scene.py");
+        let glb_path = base_dir.join("roblox_asset.glb");
+        let blend_path = base_dir.join("roblox_asset.blend");
 
-        let verify_script = format!(
+        let glb_path_escaped = serde_json::to_string(&glb_path.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "\"roblox_asset.glb\"".to_string());
+        let blend_path_escaped = serde_json::to_string(&blend_path.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "\"roblox_asset.blend\"".to_string());
+
+        let verify_and_export_script = format!(
             r#"import bpy, sys, traceback
 bpy.ops.object.select_all(action='SELECT')
 bpy.ops.object.delete(use_global=False)
@@ -299,20 +403,25 @@ bpy.ops.object.delete(use_global=False)
 try:
     user_code = {raw_py_str}
     exec(user_code, {{"__name__": "__main__", "bpy": bpy}})
+
+    mesh_objs = [o for o in bpy.data.objects if o.type == 'MESH']
+    if len(mesh_objs) == 0:
+        raise RuntimeError("생성된 3D 메시(MESH) 오브젝트가 0개입니다.")
+
+    bpy.ops.wm.save_as_mainfile(filepath={blend_path})
+    bpy.ops.export_scene.gltf(filepath={glb_path}, export_format='GLB', use_selection=False)
 except Exception:
     traceback.print_exc()
     sys.exit(1)
 "#,
-            raw_py_str = serde_json::to_string(&bpy_code).unwrap_or_else(|_| "\"\"".to_string())
+            raw_py_str = serde_json::to_string(&bpy_code).unwrap_or_else(|_| "\"\"".to_string()),
+            blend_path = blend_path_escaped,
+            glb_path = glb_path_escaped,
         );
 
-        let wrapped_script = format!(
+        let gui_script = format!(
             r#"import bpy
-bpy.ops.object.select_all(action='SELECT')
-bpy.ops.object.delete(use_global=False)
-
-user_code = {raw_py_str}
-exec(user_code, {{"__name__": "__main__", "bpy": bpy}})
+bpy.ops.wm.open_mainfile(filepath={blend_path})
 
 bpy.ops.object.select_all(action='DESELECT')
 for obj in bpy.data.objects:
@@ -328,51 +437,102 @@ if bpy.context.screen:
                     with bpy.context.temp_override(area=area, region=region):
                         bpy.ops.view3d.view_selected(use_all_regions=False)
 "#,
-            raw_py_str = serde_json::to_string(&bpy_code).unwrap_or_else(|_| "\"\"".to_string())
+            blend_path = blend_path_escaped,
         );
 
-        if let Some(blender_exe) = find_blender_executable() {
-            let verify_path = base_dir.join("_verify_scene.py");
-            let _ = fs::write(&verify_path, &verify_script);
-
-            if let Ok(output) = Command::new(&blender_exe)
-                .args(["--background", "--python"])
-                .arg(&verify_path)
-                .output()
-            {
-                let _ = fs::remove_file(&verify_path);
-                let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
-                let stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
-                let combined_log = format!("{}\n{}", stdout_str, stderr_str);
-
-                if !output.status.success() || combined_log.contains("Traceback (most recent call last)") {
-                    let err_snippet = combined_log
-                        .find("Traceback (most recent call last)")
-                        .map(|idx| combined_log[idx..].chars().take(1200).collect::<String>())
-                        .unwrap_or_else(|| {
-                            combined_log
-                                .chars()
-                                .rev()
-                                .take(800)
-                                .collect::<String>()
-                                .chars()
-                                .rev()
-                                .collect()
-                        });
-
-                    return Ok(DeployResult {
-                        success: false,
-                        message: format!("Blender 스크립트 오류 감지 ({}) -> 자동 복구 시작", bpy_agent.to_uppercase()),
-                        failed_agent: Some(bpy_agent),
-                        error_log: Some(err_snippet),
-                    });
-                }
+        let blender_exe = match find_blender_executable() {
+            Some(exe) => exe,
+            None => {
+                return Ok(DeployResult {
+                    success: false,
+                    message: "Blender 실행 파일을 찾을 수 없어 3D 빌드 증명에 실패했습니다.".to_string(),
+                    failed_agent: None,
+                    error_log: Some("C:/Program Files/Blender Foundation 경로에 Blender가 설치되어 있는지 확인하세요.".to_string()),
+                    output_dir: base_dir_str,
+                    artifacts,
+                });
             }
+        };
 
-            let _ = fs::write(&script_path, &wrapped_script);
-            let _ = Command::new(blender_exe).arg("--python").arg(&script_path).spawn();
-            actions_done.push("Blender 3D 검증 및 자동 렌더링 시작".to_string());
+        let verify_path = base_dir.join("_build_and_export.py");
+        let _ = fs::write(&verify_path, &verify_and_export_script);
+
+        let output = Command::new(&blender_exe)
+            .args(["--background", "--python"])
+            .arg(&verify_path)
+            .output()
+            .map_err(|e| format!("Blender 백그라운드 프로세스 실행 실패: {}", e))?;
+
+        let _ = fs::remove_file(&verify_path);
+        let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
+        let stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
+        let combined_log = format!("{}\n{}", stdout_str, stderr_str);
+
+        if !output.status.success() || combined_log.contains("Traceback (most recent call last)") {
+            let err_snippet = combined_log
+                .find("Traceback (most recent call last)")
+                .map(|idx| combined_log[idx..].chars().take(1200).collect::<String>())
+                .unwrap_or_else(|| {
+                    combined_log
+                        .chars()
+                        .rev()
+                        .take(800)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect()
+                });
+
+            return Ok(DeployResult {
+                success: false,
+                message: format!("Blender 3D 빌드 오류 ({}) -> 자동 복구 시작", bpy_agent.to_uppercase()),
+                failed_agent: Some(bpy_agent),
+                error_log: Some(err_snippet),
+                output_dir: base_dir_str,
+                artifacts,
+            });
         }
+
+        let glb_size = fs::metadata(&glb_path).map(|m| m.len()).unwrap_or(0);
+        let blend_size = fs::metadata(&blend_path).map(|m| m.len()).unwrap_or(0);
+
+        if glb_size == 0 {
+            return Ok(DeployResult {
+                success: false,
+                message: "Blender 실행은 완료되었으나 .glb 에셋 추출에 실패했습니다.".to_string(),
+                failed_agent: Some(bpy_agent),
+                error_log: Some("roblox_asset.glb 파일이 생성되지 않았거나 크기가 0바이트입니다.".to_string()),
+                output_dir: base_dir_str,
+                artifacts,
+            });
+        }
+
+        artifacts.insert(
+            0,
+            GeneratedArtifact {
+                name: "roblox_asset.glb".to_string(),
+                rel_path: "roblox_asset.glb".to_string(),
+                size_bytes: glb_size,
+                verified: true,
+                kind: "glb".to_string(),
+            },
+        );
+        if blend_size > 0 {
+            artifacts.insert(
+                1,
+                GeneratedArtifact {
+                    name: "roblox_asset.blend".to_string(),
+                    rel_path: "roblox_asset.blend".to_string(),
+                    size_bytes: blend_size,
+                    verified: true,
+                    kind: "blend".to_string(),
+                },
+            );
+        }
+
+        let _ = fs::write(&script_path, &gui_script);
+        let _ = Command::new(blender_exe).arg(&blend_path).arg("--python").arg(&script_path).spawn();
+        actions_done.push(format!("Roblox GLB 추출 증명 완료 ({} KB)", (glb_size / 1024).max(1)));
     }
 
     if code_files_count > 0 {
@@ -380,20 +540,27 @@ if bpy.context.screen:
         c.args(["/C", "code"]);
         c.arg(&base_dir);
         let _ = c.spawn();
-        actions_done.push(format!("VS Code 프로젝트({}개 파일) 무결성 검증 및 오픈", code_files_count));
+        actions_done.push(format!("코드 {}개 파일 검증 완료", code_files_count));
     }
 
-    let msg = if actions_done.is_empty() {
-        "응답 텍스트 수집 완료".to_string()
-    } else {
-        format!("올 오토 실행 완료: {}", actions_done.join(" + "))
-    };
+    if actions_done.is_empty() {
+        return Ok(DeployResult {
+            success: false,
+            message: "실행 가능한 코드나 3D 에셋 블록이 추출되지 않았습니다.".to_string(),
+            failed_agent: None,
+            error_log: Some("AI 응답에 유효한 코드 블록(```)이 포함되지 않았습니다.".to_string()),
+            output_dir: base_dir_str,
+            artifacts,
+        });
+    }
 
     Ok(DeployResult {
         success: true,
-        message: msg,
+        message: format!("검증 및 로컬 배포 완료: {}", actions_done.join(" · ")),
         failed_agent: None,
         error_log: None,
+        output_dir: base_dir_str,
+        artifacts,
     })
 }
 
@@ -455,51 +622,25 @@ fn detect_extension(fence_lang: &str, raw_response: &str, code: &str) -> &'stati
 async fn focus_single_agent_webview(
     app: tauri::AppHandle,
     target_agent: Option<String>,
-    width: f64,
-    height: f64,
 ) -> Result<String, String> {
-    let window = app
-        .windows()
-        .values()
-        .next()
-        .cloned()
-        .ok_or("활성화된 앱 창이 없습니다.")?;
-
-    let w = if width > 400.0 { width } else { 1200.0 };
-    let h = if height > 400.0 { height } else { 800.0 };
-
-    let modal_w = (w * 0.46).clamp(460.0, 580.0);
-    let header_h = 44.0;
-    let total_modal_h = (h - 120.0).clamp(500.0, 720.0);
-    let webview_h = total_modal_h - header_h;
-
-    let modal_x = (w - modal_w) / 2.0;
-    let modal_y = ((h - total_modal_h) / 2.0).max(60.0) + header_h;
-
     let targets = [
-        ("claude", "webview-claude", "https://claude.ai"),
-        ("gemini", "webview-gemini", "https://gemini.google.com"),
-        ("chatgpt", "webview-chatgpt", "https://chatgpt.com"),
+        ("claude", "webview-claude", "https://claude.ai", "TRIDUO · Claude Vault"),
+        ("gemini", "webview-gemini", "https://gemini.google.com", "TRIDUO · Gemini Vault"),
+        ("chatgpt", "webview-chatgpt", "https://chatgpt.com", "TRIDUO · ChatGPT Vault"),
     ];
 
-    for (key, label, url) in targets {
+    for (key, label, url, win_title) in targets {
         let is_selected = target_agent.as_deref() == Some(key);
 
-        let target_pos = if is_selected {
-            LogicalPosition::new(modal_x, modal_y)
-        } else {
-            LogicalPosition::new(-3500.0, 80.0)
-        };
-        let target_size = if is_selected {
-            LogicalSize::new(modal_w, webview_h)
-        } else {
-            LogicalSize::new(960.0, 720.0)
-        };
-
-        if let Some(existing) = app.get_webview(label) {
-            let _ = existing.set_position(target_pos);
-            let _ = existing.set_size(target_size);
-        } else {
+        if let Some(existing) = app.get_webview_window(label) {
+            if is_selected {
+                let _ = existing.center();
+                let _ = existing.show();
+                let _ = existing.set_focus();
+            } else {
+                let _ = existing.hide();
+            }
+        } else if is_selected {
             let app_clone = app.clone();
             let app_esc_clone = app.clone();
             let app_auth_clone = app.clone();
@@ -507,7 +648,11 @@ async fn focus_single_agent_webview(
             let chunk_buffer: Arc<Mutex<HashMap<usize, String>>> = Arc::new(Mutex::new(HashMap::new()));
             let isolated_dir = get_isolated_profile_dir(&agent_key);
 
-            let builder = WebviewBuilder::new(label, WebviewUrl::External(url.parse().unwrap()))
+            let win = WebviewWindowBuilder::new(&app, label, WebviewUrl::External(url.parse().unwrap()))
+                .title(win_title)
+                .inner_size(520.0, 720.0)
+                .resizable(true)
+                .center()
                 .data_directory(isolated_dir)
                 .initialization_script(
                     r#"
@@ -563,17 +708,28 @@ async fn focus_single_agent_webview(
                             }
                         }
                     }
-                });
+                })
+                .build()
+                .map_err(|e| format!("{} 창 생성 실패: {}", label, e))?;
 
-            window
-                .add_child(builder, target_pos, target_size)
-                .map_err(|e| format!("{} 초기화 실패: {}", label, e))?;
+            let app_close_event = app.clone();
+            let win_clone = win.clone();
+            win.on_window_event(move |event| {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = win_clone.hide();
+                    let _ = app_close_event.emit("close-auth-modal", ());
+                }
+            });
+
+            let _ = win.show();
+            let _ = win.set_focus();
         }
     }
 
     Ok(match target_agent {
-        Some(ag) => format!("{} 보안 세션 인증 중 · ESC 또는 닫기 버튼으로 복귀", ag.to_uppercase()),
-        None => "시스템 준비 완료 · 자율 지휘 대기 중".to_string(),
+        Some(ag) => format!("{} 보안 인증 창 열림 · 로그인 후 창 닫기(X) 또는 ESC", ag.to_uppercase()),
+        None => "Ready · Local Vault Active".to_string(),
     })
 }
 
@@ -624,11 +780,11 @@ async fn execute_custom_step(
         "#
     );
 
-    if let Some(wv) = app.get_webview(&label) {
+    if let Some(wv) = app.get_webview_window(&label) {
         let _ = wv.eval(&script);
         Ok(format!("{} 에이전트에게 작업 전송 완료", agent.to_uppercase()))
     } else {
-        Err(format!("{} 웹뷰를 찾을 수 없습니다.", agent))
+        Err(format!("{} 창을 찾을 수 없습니다.", agent))
     }
 }
 
@@ -644,7 +800,7 @@ async fn sync_ai_outputs(app: tauri::AppHandle, target_agent: Option<String>) ->
     };
 
     for label in labels {
-        if let Some(wv) = app.get_webview(&label) {
+        if let Some(wv) = app.get_webview_window(&label) {
             let script = r#"
                 (function() {
                     const candidates = document.querySelectorAll('model-response, [data-message-author-role="assistant"], .font-claude-message, .markdown, main article');
@@ -701,7 +857,8 @@ pub fn run() {
             sync_ai_outputs,
             clear_agent_sessions,
             check_auth_status,
-            window_control
+            window_control,
+            open_folder_in_explorer
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
