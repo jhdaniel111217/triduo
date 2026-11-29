@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import "./App.css";
 
 type AgentType = "gemini" | "chatgpt" | "claude";
 
@@ -17,16 +18,26 @@ interface WorkerTask {
   feedbackInput: string;
 }
 
+interface DeployResult {
+  success: boolean;
+  message: string;
+  failed_agent?: string | null;
+  error_log?: string | null;
+}
+
 const AGENT_LABELS: Record<AgentType, string> = {
   gemini: "GEMINI",
   chatgpt: "CHATGPT",
   claude: "CLAUDE",
 };
 
+const ALL_AGENTS: AgentType[] = ["gemini", "chatgpt", "claude"];
+
 function App() {
   const [mission, setMission] = useState("");
   const [showLogins, setShowLogins] = useState(false);
-  const [status, setStatus] = useState("올 오토 자율 지휘 대기 중");
+  const [status, setStatus] = useState("시스템 준비 완료 · 자율 지휘 대기 중");
+  const [stepStage, setStepStage] = useState<"idle" | "planning" | "coding" | "deploying" | "done">("idle");
 
   const [commander, setCommander] = useState<AgentType>("gemini");
   const [commanderSelfWork, setCommanderSelfWork] = useState(true);
@@ -36,9 +47,10 @@ function App() {
     claude: false,
   });
 
-  const [commanderPlanLog, setCommanderPlanLog] = useState("대기 중");
+  const [commanderPlanLog, setCommanderPlanLog] = useState("목표를 입력하면 총괄 AI의 아키텍처 설계 및 분배 로그가 표시됩니다.");
   const [workerTasks, setWorkerTasks] = useState<WorkerTask[]>([]);
   const [isRunning, setIsRunning] = useState(false);
+  const [copiedAgent, setCopiedAgent] = useState<string | null>(null);
 
   const latestOutputsRef = useRef<Record<AgentType, string>>({
     gemini: "",
@@ -74,6 +86,15 @@ function App() {
       setStatus(res);
     } catch (err) {
       setStatus(String(err));
+    }
+  }
+
+  async function handleLaunchTool(tool: string) {
+    try {
+      const res = await invoke<string>("launch_local_tool", { tool });
+      setStatus(res);
+    } catch (err) {
+      setStatus(`툴 실행 오류: ${err}`);
     }
   }
 
@@ -147,7 +168,7 @@ function App() {
             const agentName = String(t.agent).toLowerCase() as AgentType;
             return {
               agent: participantList.includes(agentName) ? agentName : participantList[0],
-              assignedRole: t.role || "세부 구현",
+              assignedRole: t.role || "세부 모듈 구현",
               prompt: t.prompt || mission,
               output: "구현 대기 중...",
               feedbackInput: "",
@@ -174,14 +195,69 @@ function App() {
     };
   }
 
-  async function runAutoDeploy(currentMission: string, tasks: WorkerTask[]) {
-    setStatus("산출물 자동 조립 및 로컬 툴 실행 중...");
+  async function runAutoDeploy(currentMission: string, tasks: WorkerTask[], retryCount = 0) {
+    setStepStage("deploying");
+    setStatus(
+      retryCount === 0
+        ? "산출물 백그라운드 무결성 검증 및 로컬 배포 중..."
+        : `자동 복구 재검증 중 (${retryCount}/2회)...`
+    );
+
     const payload: [string, string][] = tasks.map((t) => [t.agent, t.output]);
-    const deployRes = await invoke<string>("auto_deploy_outputs", {
+    const deployRes = await invoke<DeployResult>("auto_deploy_outputs", {
       mission: currentMission,
       outputs: payload,
     });
-    setStatus(deployRes);
+
+    // 에러 감지 시 자가 수정 루프 가동 (최대 2회)
+    if (!deployRes.success && deployRes.failed_agent && deployRes.error_log && retryCount < 2 && !stopRef.current) {
+      const targetAgent = deployRes.failed_agent as AgentType;
+      const targetTask = tasks.find((t) => t.agent === targetAgent);
+
+      if (targetTask) {
+        setStepStage("coding");
+        phaseRef.current = "coding";
+        setStatus(
+          `[자가 복구 ${retryCount + 1}/2] ${AGENT_LABELS[targetAgent]} 실행 오류 감지 → 자동 코드 수정 지시 중...`
+        );
+
+        setWorkerTasks((prev) =>
+          prev.map((t) =>
+            t.agent === targetAgent
+              ? {
+                  ...t,
+                  output: `[자동 오류 복구 진행 중 (${retryCount + 1}/2)...]\n감지된 에러:\n${deployRes.error_log}`,
+                }
+              : t
+          )
+        );
+
+        await invoke("sync_ai_outputs", { targetAgent });
+        await new Promise((r) => setTimeout(r, 300));
+        const baseline = latestOutputsRef.current[targetAgent] || "";
+
+        await invoke("execute_custom_step", {
+          agent: targetAgent,
+          roleInstruction: `방금 작성한 코드를 로컬 실행 환경에서 테스트한 결과 아래 런타임/문법 오류가 발생했다. 원인을 분석해 오류가 완전히 해결된 전체 코드 블록(\`\`\`)만 다시 출력하라. 설명은 생략한다.`,
+          mission: `[발생한 에러 로그]\n${deployRes.error_log}`,
+          previousOutput: targetTask.output,
+        });
+
+        const fixedCode = await waitForAgentCompletion(targetAgent, baseline);
+        const updatedTasks = tasks.map((t) =>
+          t.agent === targetAgent ? { ...t, output: fixedCode } : t
+        );
+        setWorkerTasks(updatedTasks);
+
+        if (!stopRef.current) {
+          await runAutoDeploy(currentMission, updatedTasks, retryCount + 1);
+        }
+        return;
+      }
+    }
+
+    setStatus(deployRes.message);
+    setStepStage("done");
   }
 
   async function handleStartCommand() {
@@ -190,16 +266,22 @@ function App() {
       return;
     }
 
-    const otherWorkers = (["gemini", "chatgpt", "claude"] as AgentType[]).filter(
+    const otherWorkers = ALL_AGENTS.filter(
       (a) => a !== commander && enabledWorkers[a]
     );
     const participants: AgentType[] = commanderSelfWork
       ? [commander, ...otherWorkers]
       : otherWorkers;
 
+    if (participants.length === 0) {
+      setStatus("최소 1명 이상의 실행 에이전트(직접 코딩 참여 또는 워커)를 선택하세요.");
+      return;
+    }
+
     stopRef.current = false;
     setIsRunning(true);
     phaseRef.current = "planning";
+    setStepStage("planning");
 
     setCommanderPlanLog(`[${AGENT_LABELS[commander]}] 작업 분석 및 실행 전략 수립 중...`);
     setWorkerTasks([]);
@@ -211,16 +293,16 @@ function App() {
 
       const workerNames = otherWorkers.map((w) => `"${w}"`).join(", ");
       const participantNames = participants.map((p) => `"${p}"`).join(", ");
-      const fileRule = `모든 코드 블록의 첫 줄에는 반드시 저장할 상대 파일 경로 주석을 적어라 (예: // file: src/main.ts 또는 -- file: ServerScriptService/Main.lua 또는 # file: scripts/model.py).`;
+      const fileRule = `모든 코드 블록의 첫 줄에는 반드시 저장할 상대 파일 경로 주석을 적어라 (예: // file: src/main.ts 또는 -- file: ServerScriptService/Main.lua 또는 # file: scripts/model.py). Blender Python(bpy) 스크립트를 작성할 때는 반드시 최상단에 bpy.ops.wm.read_factory_settings(use_empty=True)를 호출하여 기본 큐브가 겹치지 않게 제거하라.`;
 
-      const commanderInstruction = `너는 이 프로젝트의 총괄 오케스트레이터다. 목표를 보고 아래 두 가지 방식 중 가장 효율적인 하나를 스스로 선택해라.
+      const commanderInstruction = `너는 이 프로젝트의 총괄 오케스트레이터다. 목표를 보고 아래 두 가지 방식 중 가장 효율적인 하나를 스스로 선택하라.
 
 [경우 A: 단순하거나 단일 파일로 끝나는 작업일 때 -> 혼자 즉시 해결]
 - 분배 JSON을 만들지 말고, 바로 실행 가능한 완성된 코드 블록(\`\`\`)만 작성하고 답변을 끝내라.
 - ${fileRule}
 
 [경우 B: 3D 모델링 + 코드가 동시에 필요하거나 여러 모듈로 나뉘는 복합 작업일 때 -> 팀 분배]
-- 직접 코드를 짜지 말고, 투입 가능한 AI 목록 [${participantNames}] (협업 작업자: [${workerNames}])에게 역할을 나누어 아래 JSON 블록만 출력해라:
+- 직접 코드를 짜지 말고, 투입 가능한 AI 목록 [${participantNames}] (협업 작업자: [${workerNames}])에게 역할을 나누어 아래 JSON 블록만 출력하라:
 \`\`\`json
 {
   "mode": "delegate",
@@ -229,13 +311,13 @@ function App() {
     {
       "agent": "ai이름(소문자)",
       "role": "부여한 역할 한 줄 요약",
-      "prompt": "해당 AI에게 그대로 전달할 구체적인 코드 작성 지시문 (3D 모델링일 경우 'Blender Python(bpy) 코드만 작성하라'고 명시)"
+      "prompt": "해당 AI에게 그대로 전달할 구체적인 코드 작성 지시문 (3D 모델링일 경우 'Blender Python(bpy) 코드만 작성하고 첫 줄에 bpy.ops.wm.read_factory_settings(use_empty=True)를 넣어 기본 큐브를 지워라'고 명시)"
     }
   ]
 }
 \`\`\``;
 
-      setStatus(`1단계: ${AGENT_LABELS[commander]}가 작업 규모 판단 중...`);
+      setStatus(`1단계: ${AGENT_LABELS[commander]}가 작업 규모 판단 및 설계 중...`);
       await invoke("execute_custom_step", {
         agent: commander,
         roleInstruction: commanderInstruction,
@@ -257,6 +339,7 @@ function App() {
 
       setWorkerTasks(decision.tasks);
       phaseRef.current = "coding";
+      setStepStage("coding");
 
       const completedTasks = [...decision.tasks];
 
@@ -293,6 +376,7 @@ function App() {
       }
     } catch (err) {
       setStatus(`오류 발생: ${err}`);
+      setStepStage("idle");
     } finally {
       phaseRef.current = "idle";
       setIsRunning(false);
@@ -307,6 +391,7 @@ function App() {
     stopRef.current = false;
     setIsRunning(true);
     phaseRef.current = "coding";
+    setStepStage("coding");
 
     setWorkerTasks((prev) =>
       prev.map((t) =>
@@ -321,7 +406,7 @@ function App() {
       await new Promise((r) => setTimeout(r, 300));
       const baseline = latestOutputsRef.current[targetAgent] || "";
 
-      setStatus(`${AGENT_LABELS[targetAgent]} 수정 반영 중...`);
+      setStatus(`${AGENT_LABELS[targetAgent]} 수정 피드백 반영 중...`);
       await invoke("execute_custom_step", {
         agent: targetAgent,
         roleInstruction: `사용자의 수정 피드백을 반영하여 기존 코드를 개선해라. 설명 없이 전체 완성된 코드 블록(\`\`\`)만 출력해라.`,
@@ -350,74 +435,122 @@ function App() {
     stopRef.current = true;
     phaseRef.current = "idle";
     setIsRunning(false);
+    setStepStage("idle");
     setStatus("지휘 중단됨");
   }
 
+  function handleCopyCode(agent: string, text: string) {
+    navigator.clipboard.writeText(text);
+    setCopiedAgent(agent);
+    setTimeout(() => setCopiedAgent(null), 1500);
+  }
+
   return (
-    <div style={{ background: "#09090b", color: "#f4f4f5", minHeight: "100vh", padding: "20px", boxSizing: "border-box", fontFamily: "sans-serif" }}>
+    <div className="app-shell">
       {/* 상단 제어 바 */}
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid #27272a", paddingBottom: "12px", marginBottom: "16px" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
-          <strong style={{ fontSize: "16px", letterSpacing: "1px" }}>TRIDUO</strong>
-          <span style={{ fontSize: "12px", color: isRunning ? "#34d399" : "#a1a1aa" }}>{status}</span>
+      <header className="topbar">
+        <div className="brand-group">
+          <div className="brand-logo">
+            <span className="brand-dot" />
+            TRIDUO
+          </div>
+          <div className={`status-pill ${isRunning ? "active" : ""}`}>
+            <span className="pulse-dot" />
+            <span>{status}</span>
+          </div>
         </div>
 
-        <button
-          onClick={handleToggleLoginView}
-          style={{ background: showLogins ? "#ef4444" : "#27272a", color: "#fff", border: "1px solid #52525b", padding: "6px 12px", cursor: "pointer", fontSize: "12px" }}
-        >
-          {showLogins ? "로그인 창 닫기" : "AI 계정 연결"}
-        </button>
-      </div>
+        <div className="topbar-actions">
+          <button
+            className="btn btn-tool"
+            onClick={() => handleLaunchTool("blender")}
+            title="Blender 즉시 실행"
+          >
+            Blender 열기
+          </button>
+          <button
+            className="btn btn-tool"
+            onClick={() => handleLaunchTool("vscode")}
+            title="VS Code 즉시 실행"
+          >
+            VS Code 열기
+          </button>
+          <button
+            className={`btn ${showLogins ? "btn-danger" : ""}`}
+            onClick={handleToggleLoginView}
+          >
+            {showLogins ? "로그인 창 닫기" : "AI 계정 연결"}
+          </button>
+        </div>
+      </header>
 
       {!showLogins && (
         <>
-          {/* 에이전트 라인업 바 */}
-          <div style={{ display: "flex", flexWrap: "wrap", gap: "20px", alignItems: "center", background: "#121215", border: "1px solid #27272a", padding: "10px 16px", marginBottom: "14px" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-              <span style={{ fontSize: "12px", color: "#60a5fa", fontWeight: "bold" }}>총괄:</span>
-              <select
-                value={commander}
-                onChange={(e) => handleSelectCommander(e.target.value as AgentType)}
-                style={{ background: "#18181b", color: "#fff", border: "1px solid #3f3f46", padding: "4px 10px", fontSize: "12px", fontWeight: "bold" }}
-              >
-                <option value="gemini">GEMINI</option>
-                <option value="chatgpt">CHATGPT</option>
-                <option value="claude">CLAUDE</option>
-              </select>
-
-              <label style={{ display: "flex", alignItems: "center", gap: "4px", fontSize: "12px", color: "#93c5fd", cursor: "pointer", marginLeft: "4px" }}>
+          {/* 에이전트 라인업 & 파이프라인 상태 바 */}
+          <div className="control-bar">
+            <div className="agent-group">
+              <span className="group-label commander">총괄</span>
+              <div className="agent-pills">
+                {ALL_AGENTS.map((agent) => (
+                  <button
+                    key={agent}
+                    className={`agent-chip ${commander === agent ? "selected-commander" : ""}`}
+                    onClick={() => handleSelectCommander(agent)}
+                    disabled={isRunning}
+                  >
+                    {AGENT_LABELS[agent]}
+                  </button>
+                ))}
+              </div>
+              <label className="checkbox-label">
                 <input
                   type="checkbox"
                   checked={commanderSelfWork}
                   onChange={(e) => setCommanderSelfWork(e.target.checked)}
+                  disabled={isRunning}
                 />
-                직접 코딩 참여
+                직접 구현 참여
               </label>
+
+              <span style={{ color: "#27272a" }}>|</span>
+
+              <span className="group-label worker">팀원</span>
+              <div className="agent-pills">
+                {ALL_AGENTS.filter((a) => a !== commander).map((agent) => (
+                  <button
+                    key={agent}
+                    className={`agent-chip ${enabledWorkers[agent] ? "selected-worker" : ""}`}
+                    onClick={() => toggleWorker(agent)}
+                    disabled={isRunning}
+                  >
+                    {AGENT_LABELS[agent]}
+                  </button>
+                ))}
+              </div>
             </div>
 
-            <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
-              <span style={{ fontSize: "12px", color: "#34d399", fontWeight: "bold" }}>팀원:</span>
-              {(["gemini", "chatgpt", "claude"] as AgentType[])
-                .filter((a) => a !== commander)
-                .map((agent) => (
-                  <label key={agent} style={{ display: "flex", alignItems: "center", gap: "4px", fontSize: "12px", cursor: "pointer" }}>
-                    <input
-                      type="checkbox"
-                      checked={enabledWorkers[agent]}
-                      onChange={() => toggleWorker(agent)}
-                    />
-                    {AGENT_LABELS[agent]}
-                  </label>
-                ))}
+            {/* 단계 인디케이터 */}
+            <div className="pipeline-steps">
+              <span className={`step-badge ${stepStage === "planning" ? "active" : ["coding", "deploying", "done"].includes(stepStage) ? "done" : ""}`}>
+                1. 전략 설계
+              </span>
+              <span>→</span>
+              <span className={`step-badge ${stepStage === "coding" ? "active" : ["deploying", "done"].includes(stepStage) ? "done" : ""}`}>
+                2. 병렬 구현
+              </span>
+              <span>→</span>
+              <span className={`step-badge ${stepStage === "deploying" ? "active" : stepStage === "done" ? "done" : ""}`}>
+                3. 로컬 배포
+              </span>
             </div>
           </div>
 
-          {/* 미션 입력 및 실행 (원클릭 올 오토) */}
-          <div style={{ display: "flex", gap: "10px", marginBottom: "18px" }}>
+          {/* 미션 입력 박스 */}
+          <div className="mission-box">
             <textarea
+              className="mission-input"
               rows={2}
-              placeholder="무엇을 만들까요? 입력 후 실행하면 설계부터 구현, Blender/VS Code 실행까지 전부 자동으로 완료됩니다."
+              placeholder="무엇을 만들까요? 목표를 입력하면 설계부터 코드/3D 모델 생성, 로컬 앱 자동 실행까지 한 번에 완료됩니다. (Enter: 실행 / Shift+Enter: 줄바꿈)"
               value={mission}
               onChange={(e) => setMission(e.target.value)}
               onKeyDown={(e) => {
@@ -426,45 +559,37 @@ function App() {
                   handleStartCommand();
                 }
               }}
-              style={{ flex: 1, background: "#121215", color: "#fff", border: "1px solid #3f3f46", padding: "12px", fontSize: "14px", resize: "none" }}
             />
             {!isRunning ? (
-              <button
-                onClick={handleStartCommand}
-                style={{ padding: "0 28px", background: "#fafafa", color: "#09090b", fontWeight: "bold", border: "none", cursor: "pointer", fontSize: "14px" }}
-              >
+              <button className="btn btn-primary mission-submit" onClick={handleStartCommand}>
                 실행
               </button>
             ) : (
-              <button
-                onClick={handleStop}
-                style={{ padding: "0 28px", background: "#ef4444", color: "#fff", fontWeight: "bold", border: "none", cursor: "pointer", fontSize: "14px" }}
-              >
+              <button className="btn btn-danger mission-submit" onClick={handleStop}>
                 중지
               </button>
             )}
           </div>
 
-          {/* 실시간 진행 & 결과 보드 */}
-          <div style={{ display: "grid", gridTemplateColumns: "0.85fr 1.65fr", gap: "16px" }}>
+          {/* 실시간 진행 & 결과 워크스페이스 */}
+          <div className="workspace-grid">
             {/* 왼쪽: 커맨더 판단 로그 */}
-            <div style={{ background: "#121215", border: "1px solid #1d4ed8", padding: "14px", display: "flex", flexDirection: "column", height: "490px" }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
-                <span style={{ color: "#60a5fa", fontWeight: "bold", fontSize: "13px" }}>
-                  PLAN · {AGENT_LABELS[commander]}
-                </span>
-                <span style={{ fontSize: "11px", color: "#71717a" }}>자율 설계 로그</span>
+            <section className="panel commander-panel">
+              <div className="panel-header">
+                <div className="panel-title blue">
+                  <span>PLAN · {AGENT_LABELS[commander]}</span>
+                </div>
+                <span className="role-tag">자율 설계 로그</span>
               </div>
-              <pre style={{ flex: 1, overflowY: "auto", whiteSpace: "pre-wrap", fontSize: "12px", lineHeight: "1.5", color: "#d4d4d8", background: "#09090b", padding: "10px", border: "1px solid #1f1f23", margin: 0 }}>
-                {commanderPlanLog}
-              </pre>
-            </div>
+              <pre className="code-viewer">{commanderPlanLog}</pre>
+            </section>
 
             {/* 오른쪽: 자동 구현 산출물 */}
-            <div style={{ display: "flex", flexDirection: "column", gap: "12px", height: "490px", overflowY: "auto" }}>
+            <section className="workers-column">
               {workerTasks.length === 0 ? (
-                <div style={{ flex: 1, background: "#121215", border: "1px solid #27272a", display: "flex", alignItems: "center", justifyContent: "center", color: "#71717a", fontSize: "13px" }}>
-                  목표를 입력하고 실행하면 결과가 이곳에 생성되며 로컬 툴이 자동으로 열립니다.
+                <div className="empty-state">
+                  <strong style={{ color: "#a1a1aa", fontSize: "14px" }}>실행 대기 중</strong>
+                  <span>위 입력창에 목표를 적고 실행하면 각 AI가 생성한 코드와 3D 스크립트가 이곳에 표시됩니다.</span>
                 </div>
               ) : (
                 workerTasks.map((task) => {
@@ -472,36 +597,33 @@ function App() {
                   return (
                     <div
                       key={task.agent}
-                      style={{
-                        flex: 1,
-                        background: "#121215",
-                        border: isCommanderCard ? "1px solid #2563eb" : "1px solid #27272a",
-                        padding: "14px",
-                        display: "flex",
-                        flexDirection: "column",
-                        minHeight: "230px",
-                      }}
+                      className={`worker-card ${isCommanderCard ? "is-commander" : ""}`}
                     >
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "6px" }}>
-                        <div>
-                          <span style={{ color: isCommanderCard ? "#60a5fa" : "#34d399", fontWeight: "bold", fontSize: "13px", marginRight: "8px" }}>
-                            {isCommanderCard ? `COMMANDER · ${AGENT_LABELS[task.agent]}` : `WORKER · ${AGENT_LABELS[task.agent]}`}
+                      <div className="panel-header">
+                        <div className={`panel-title ${isCommanderCard ? "blue" : "green"}`}>
+                          <span>
+                            {isCommanderCard
+                              ? `COMMANDER · ${AGENT_LABELS[task.agent]}`
+                              : `WORKER · ${AGENT_LABELS[task.agent]}`}
                           </span>
-                          <span style={{ fontSize: "11px", color: "#a1a1aa", background: "#18181b", padding: "2px 6px", border: "1px solid #27272a" }}>
-                            {task.assignedRole}
-                          </span>
+                          <span className="role-tag">{task.assignedRole}</span>
                         </div>
+                        <button
+                          className="copy-btn"
+                          onClick={() => handleCopyCode(task.agent, task.output)}
+                        >
+                          {copiedAgent === task.agent ? "복사됨" : "코드 복사"}
+                        </button>
                       </div>
 
-                      <pre style={{ flex: 1, overflowY: "auto", whiteSpace: "pre-wrap", fontSize: "12px", lineHeight: "1.5", color: "#d4d4d8", background: "#09090b", padding: "8px", border: "1px solid #1f1f23", margin: 0 }}>
-                        {task.output}
-                      </pre>
+                      <pre className="code-viewer">{task.output}</pre>
 
                       {/* 피드백 수정 후 자동 재배포 */}
-                      <div style={{ display: "flex", gap: "6px", marginTop: "8px" }}>
+                      <div className="feedback-bar">
                         <input
+                          className="feedback-input"
                           type="text"
-                          placeholder={`${AGENT_LABELS[task.agent]} 결과물 수정 지시 후 엔터 (자동 재실행)`}
+                          placeholder={`${AGENT_LABELS[task.agent]} 결과물 수정 지시 후 Enter (수정 후 자동 재배포)`}
                           value={task.feedbackInput}
                           onChange={(e) => {
                             const val = e.target.value;
@@ -514,21 +636,20 @@ function App() {
                               handleSendFeedback(task.agent);
                             }
                           }}
-                          style={{ flex: 1, background: "#18181b", color: "#f4f4f5", border: "1px solid #3f3f46", padding: "6px 10px", fontSize: "12px" }}
                         />
                         <button
+                          className="btn"
                           disabled={isRunning}
                           onClick={() => handleSendFeedback(task.agent)}
-                          style={{ background: "#27272a", color: "#fff", border: "1px solid #3f3f46", padding: "6px 12px", fontSize: "11px", fontWeight: "bold", cursor: isRunning ? "not-allowed" : "pointer" }}
                         >
-                          수정
+                          수정 반영
                         </button>
                       </div>
                     </div>
                   );
                 })
               )}
-            </div>
+            </section>
           </div>
         </>
       )}

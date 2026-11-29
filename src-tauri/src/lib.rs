@@ -15,6 +15,14 @@ pub struct AgentOutputPayload {
     pub content: String,
 }
 
+#[derive(Serialize)]
+pub struct DeployResult {
+    pub success: bool,
+    pub message: String,
+    pub failed_agent: Option<String>,
+    pub error_log: Option<String>,
+}
+
 fn find_blender_executable() -> Option<PathBuf> {
     let base_dir = PathBuf::from("C:/Program Files/Blender Foundation");
     if let Ok(entries) = fs::read_dir(base_dir) {
@@ -61,9 +69,9 @@ fn launch_local_tool(tool: String) -> Result<String, String> {
         .map_err(|e| format!("{} 실행 실패: {}", tool, e))
 }
 
-// 올 오토 배포 엔진: 산출물 분석 -> Blender 자동 렌더링 + VS Code 프로젝트 폴더 자동 생성 및 오픈
+// 올 오토 배포 엔진: 산출물 분석 -> 백그라운드 무결성 검증 -> Blender 자동 렌더링 + VS Code 프로젝트 오픈
 #[tauri::command]
-fn auto_deploy_outputs(mission: String, outputs: Vec<(String, String)>) -> Result<String, String> {
+fn auto_deploy_outputs(mission: String, outputs: Vec<(String, String)>) -> Result<DeployResult, String> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -82,12 +90,12 @@ fn auto_deploy_outputs(mission: String, outputs: Vec<(String, String)>) -> Resul
 
     let base_dir = env::var("USERPROFILE")
         .map(|p| PathBuf::from(p).join("Documents").join("Triduo_Projects").join(&folder_name))
-        .unwrap_or_else(|_| env::temp_dir().join("Jarvis_Projects").join(&folder_name));
+        .unwrap_or_else(|_| env::temp_dir().join("Triduo_Projects").join(&folder_name));
 
     fs::create_dir_all(&base_dir).map_err(|e| format!("작업 폴더 생성 실패: {}", e))?;
 
     let mut code_files_count = 0;
-    let mut blender_script_to_run: Option<String> = None;
+    let mut blender_script_info: Option<(String, String)> = None;
 
     for (agent_name, raw_text) in &outputs {
         let mut rest = raw_text.as_str();
@@ -114,9 +122,9 @@ fn auto_deploy_outputs(mission: String, outputs: Vec<(String, String)>) -> Resul
                 if !extracted.trim().is_empty() {
                     block_idx += 1;
 
-                    // Blender 3D 스크립트 감지
+                    // Blender 3D 스크립트 및 작성 에이전트 감지
                     if extracted.contains("import bpy") || extracted.contains("bpy.ops.") {
-                        blender_script_to_run = Some(extracted.clone());
+                        blender_script_info = Some((agent_name.clone(), extracted.clone()));
                     }
 
                     let custom_rel_path = extract_file_path_hint(before_block, &extracted);
@@ -143,15 +151,31 @@ fn auto_deploy_outputs(mission: String, outputs: Vec<(String, String)>) -> Resul
 
     let mut actions_done: Vec<String> = Vec::new();
 
-    // 1) Blender 3D 코드가 있으면 즉시 Blender 실행
-    if let Some(mut bpy_code) = blender_script_to_run {
-        bpy_code = bpy_code.replace("use_empty=True", "use_empty=False");
+    // 1) Blender 3D 코드가 있으면 백그라운드 사전 검증 후 GUI 실행
+if let Some((bpy_agent, mut bpy_code)) = blender_script_info {
+        // AI 코드 안에 read_factory_settings가 들어있으면 기본 큐브를 부활시키므로 주석 처리
+        bpy_code = bpy_code.replace("bpy.ops.wm.read_factory_settings", "# disabled: read_factory_settings");
         let script_path = base_dir.join("auto_scene.py");
+
+        let verify_script = format!(
+            r#"import bpy, sys, traceback
+bpy.ops.object.select_all(action='SELECT')
+bpy.ops.object.delete(use_global=False)
+
+try:
+    user_code = {raw_py_str}
+    exec(user_code, {{"__name__": "__main__", "bpy": bpy}})
+except Exception:
+    traceback.print_exc()
+    sys.exit(1)
+"#,
+            raw_py_str = serde_json::to_string(&bpy_code).unwrap_or_else(|_| "\"\"".to_string())
+        );
+
         let wrapped_script = format!(
             r#"import bpy
-for obj in list(bpy.data.objects):
-    if obj.type == 'MESH':
-        bpy.data.objects.remove(obj, do_unlink=True)
+bpy.ops.object.select_all(action='SELECT')
+bpy.ops.object.delete(use_global=False)
 
 user_code = {raw_py_str}
 exec(user_code, {{"__name__": "__main__", "bpy": bpy}})
@@ -162,23 +186,59 @@ for obj in bpy.data.objects:
         obj.select_set(True)
         bpy.context.view_layer.objects.active = obj
 
-for area in bpy.context.screen.areas:
-    if area.type == 'VIEW_3D':
-        for region in area.regions:
-            if region.type == 'WINDOW':
-                with bpy.context.temp_override(area=area, region=region):
-                    bpy.ops.view3d.view_selected(use_all_regions=False)
+if bpy.context.screen:
+    for area in bpy.context.screen.areas:
+        if area.type == 'VIEW_3D':
+            for region in area.regions:
+                if region.type == 'WINDOW':
+                    with bpy.context.temp_override(area=area, region=region):
+                        bpy.ops.view3d.view_selected(use_all_regions=False)
 "#,
             raw_py_str = serde_json::to_string(&bpy_code).unwrap_or_else(|_| "\"\"".to_string())
         );
-
-        let _ = fs::write(&script_path, &wrapped_script);
         if let Some(blender_exe) = find_blender_executable() {
+            let verify_path = base_dir.join("_verify_scene.py");
+            let _ = fs::write(&verify_path, &verify_script);
+
+            if let Ok(output) = Command::new(&blender_exe)
+                .args(["--background", "--python"])
+                .arg(&verify_path)
+                .output()
+            {
+                let _ = fs::remove_file(&verify_path);
+                let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
+                let stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
+                let combined_log = format!("{}\n{}", stdout_str, stderr_str);
+
+                if !output.status.success() || combined_log.contains("Traceback (most recent call last)") {
+                    let err_snippet = combined_log
+                        .find("Traceback (most recent call last)")
+                        .map(|idx| combined_log[idx..].chars().take(1200).collect::<String>())
+                        .unwrap_or_else(|| {
+                            combined_log
+                                .chars()
+                                .rev()
+                                .take(800)
+                                .collect::<String>()
+                                .chars()
+                                .rev()
+                                .collect()
+                        });
+
+                    return Ok(DeployResult {
+                        success: false,
+                        message: format!("Blender 스크립트 오류 감지 ({}) -> 자동 복구 시작", bpy_agent.to_uppercase()),
+                        failed_agent: Some(bpy_agent),
+                        error_log: Some(err_snippet),
+                    });
+                }
+            }
+
+            let _ = fs::write(&script_path, &wrapped_script);
             let _ = Command::new(blender_exe).arg("--python").arg(&script_path).spawn();
-            actions_done.push("Blender 3D 자동 렌더링 시작".to_string());
+            actions_done.push("Blender 3D 검증 및 자동 렌더링 시작".to_string());
         }
     }
-
     // 2) 일반 코드 파일이 1개 이상 있으면 VS Code 프로젝트 자동 오픈
     if code_files_count > 0 {
         let mut c = Command::new("cmd");
@@ -188,11 +248,18 @@ for area in bpy.context.screen.areas:
         actions_done.push(format!("VS Code 프로젝트({}개 파일) 자동 오픈", code_files_count));
     }
 
-    if actions_done.is_empty() {
-        Ok("응답 텍스트 수집 완료".to_string())
+    let msg = if actions_done.is_empty() {
+        "응답 텍스트 수집 완료".to_string()
     } else {
-        Ok(format!("올 오토 실행 완료: {}", actions_done.join(" + ")))
-    }
+        format!("올 오토 실행 완료: {}", actions_done.join(" + "))
+    };
+
+    Ok(DeployResult {
+        success: true,
+        message: msg,
+        failed_agent: None,
+        error_log: None,
+    })
 }
 
 fn extract_file_path_hint(before_text: &str, code: &str) -> Option<String> {
