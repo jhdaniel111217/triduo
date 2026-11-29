@@ -11,9 +11,14 @@
   "app": {
     "windows": [
       {
-        "title": "TRIDUO",
-        "width": 1280,
-        "height": 820
+        "title": "Triduo",
+        "width": 1360,
+        "height": 860,
+        "minWidth": 1024,
+        "minHeight": 700,
+        "decorations": false,
+        "resizable": true,
+        "fullscreen": false
       }
     ],
     "security": {

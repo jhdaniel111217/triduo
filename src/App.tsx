@@ -35,8 +35,14 @@ const ALL_AGENTS: AgentType[] = ["gemini", "chatgpt", "claude"];
 
 function App() {
   const [mission, setMission] = useState("");
-  const [showLogins, setShowLogins] = useState(false);
-  const [status, setStatus] = useState("시스템 준비 완료 · 자율 지휘 대기 중");
+  const [authModalAgent, setAuthModalAgent] = useState<AgentType | null>(null);
+  const [authConnected, setAuthConnected] = useState<Record<AgentType, boolean>>({
+    gemini: false,
+    chatgpt: false,
+    claude: false,
+  });
+  const [windowSize, setWindowSize] = useState({ width: window.innerWidth, height: window.innerHeight });
+  const [status, setStatus] = useState("Ready · Local Vault Active");
   const [stepStage, setStepStage] = useState<"idle" | "planning" | "coding" | "deploying" | "done">("idle");
 
   const [commander, setCommander] = useState<AgentType>("gemini");
@@ -76,14 +82,26 @@ function App() {
     }));
   }
 
-  async function updateWebviews(visible: boolean) {
+  async function refreshAuthStatus() {
     try {
-      const res = await invoke<string>("set_ai_webviews_visibility", {
-        visible,
+      await invoke("check_auth_status");
+    } catch {
+      // ignore
+    }
+  }
+
+  async function focusAuthModal(target: AgentType | null) {
+    try {
+      const res = await invoke<string>("focus_single_agent_webview", {
+        targetAgent: target,
         width: window.innerWidth,
         height: window.innerHeight,
       });
+      setAuthModalAgent(target);
       setStatus(res);
+      if (!target) {
+        setTimeout(refreshAuthStatus, 400);
+      }
     } catch (err) {
       setStatus(String(err));
     }
@@ -102,6 +120,7 @@ function App() {
     if (!window.confirm("저장된 Gemini, ChatGPT, Claude 로그인 세션과 쿠키를 모두 삭제할까요?")) return;
     try {
       const res = await invoke<string>("clear_agent_sessions");
+      setAuthConnected({ gemini: false, chatgpt: false, claude: false });
       setStatus(res);
     } catch (err) {
       setStatus(`세션 초기화 오류: ${err}`);
@@ -109,9 +128,53 @@ function App() {
   }
 
   useEffect(() => {
-    updateWebviews(false);
+    focusAuthModal(null);
+    const initialCheck = setTimeout(refreshAuthStatus, 2500);
+    const periodicCheck = setInterval(refreshAuthStatus, 8000);
 
-    const unlisten = listen<AgentOutputPayload>("agent-output-updated", (event) => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setAuthModalAgent((current) => {
+          if (current) {
+            focusAuthModal(null);
+          }
+          return null;
+        });
+      }
+    };
+
+    const handleResize = () => {
+      setWindowSize({ width: window.innerWidth, height: window.innerHeight });
+      setAuthModalAgent((current) => {
+        if (current) {
+          invoke("focus_single_agent_webview", {
+            targetAgent: current,
+            width: window.innerWidth,
+            height: window.innerHeight,
+          });
+        }
+        return current;
+      });
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("resize", handleResize);
+
+    const unlistenClose = listen("close-auth-modal", () => {
+      focusAuthModal(null);
+    });
+
+    const unlistenAuth = listen<string>("agent-auth-status", (event) => {
+      const [ag, flag] = event.payload.split(":");
+      if (ag === "gemini" || ag === "chatgpt" || ag === "claude") {
+        setAuthConnected((prev) => ({
+          ...prev,
+          [ag]: flag === "1",
+        }));
+      }
+    });
+
+    const unlistenOutput = listen<AgentOutputPayload>("agent-output-updated", (event) => {
       const { agent, content } = event.payload;
       if (!content || !content.trim()) return;
 
@@ -130,14 +193,23 @@ function App() {
     });
 
     return () => {
-      unlisten.then((fn) => fn());
+      clearTimeout(initialCheck);
+      clearInterval(periodicCheck);
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("resize", handleResize);
+      unlistenClose.then((fn) => fn());
+      unlistenAuth.then((fn) => fn());
+      unlistenOutput.then((fn) => fn());
     };
   }, [commander]);
 
-  function handleToggleLoginView() {
-    const next = !showLogins;
-    setShowLogins(next);
-    updateWebviews(next);
+  function handleToggleSingleAuth(agent: AgentType) {
+    if (isRunning) return;
+    if (authModalAgent === agent) {
+      focusAuthModal(null);
+    } else {
+      focusAuthModal(agent);
+    }
   }
 
   async function waitForAgentCompletion(agent: AgentType, baselineText: string): Promise<string> {
@@ -219,7 +291,6 @@ function App() {
       outputs: payload,
     });
 
-    // 에러 감지 시 자가 수정 루프 가동 (최대 2회)
     if (!deployRes.success && deployRes.failed_agent && deployRes.error_log && retryCount < 2 && !stopRef.current) {
       const targetAgent = deployRes.failed_agent as AgentType;
       const targetTask = tasks.find((t) => t.agent === targetAgent);
@@ -276,6 +347,10 @@ function App() {
       return;
     }
 
+    if (authModalAgent) {
+      await focusAuthModal(null);
+    }
+
     const otherWorkers = ALL_AGENTS.filter(
       (a) => a !== commander && enabledWorkers[a]
     );
@@ -284,7 +359,7 @@ function App() {
       : otherWorkers;
 
     if (participants.length === 0) {
-      setStatus("최소 1명 이상의 실행 에이전트(직접 코딩 참여 또는 워커)를 선택하세요.");
+      setStatus("최소 1명 이상의 실행 에이전트를 선택하세요.");
       return;
     }
 
@@ -455,13 +530,17 @@ function App() {
     setTimeout(() => setCopiedAgent(null), 1500);
   }
 
+  const modalW = Math.min(Math.max(windowSize.width * 0.46, 460), 580);
+  const totalModalH = Math.min(Math.max(windowSize.height - 120, 500), 720);
+  const modalTop = Math.max((windowSize.height - totalModalH) / 2, 60);
+
   return (
     <div className="app-shell">
-      {/* 상단 제어 바 */}
+      {/* 프레임리스 올블랙 타이틀바 */}
       <header className="topbar">
         <div className="brand-group">
           <div className="brand-logo">
-            <span className="brand-dot" />
+            <span className="brand-mark" />
             TRIDUO
           </div>
           <div className={`status-pill ${isRunning ? "active" : ""}`}>
@@ -471,205 +550,322 @@ function App() {
         </div>
 
         <div className="topbar-actions">
-          <button
-            className="btn btn-tool"
-            onClick={() => handleLaunchTool("blender")}
-            title="Blender 즉시 실행"
-          >
-            Blender 열기
+          <button className="btn" onClick={() => handleLaunchTool("blender")}>
+            Blender
           </button>
-          <button
-            className="btn btn-tool"
-            onClick={() => handleLaunchTool("vscode")}
-            title="VS Code 즉시 실행"
-          >
-            VS Code 열기
+          <button className="btn" onClick={() => handleLaunchTool("vscode")}>
+            VS Code
           </button>
+
+          <span style={{ color: "rgba(255,255,255,0.08)" }}>|</span>
+
+          {/* 실제 로그인 상태가 반영되는 LED 배지 */}
+          {ALL_AGENTS.map((agent) => {
+            const isOpen = authModalAgent === agent;
+            const connected = authConnected[agent];
+            return (
+              <button
+                key={agent}
+                className={`btn ${isOpen ? "btn-primary" : ""}`}
+                disabled={isRunning}
+                onClick={() => handleToggleSingleAuth(agent)}
+                title={
+                  isRunning
+                    ? "실행 중 잠금"
+                    : connected
+                    ? `${AGENT_LABELS[agent]} 연결됨`
+                    : `${AGENT_LABELS[agent]} 로그인 필요`
+                }
+              >
+                <span
+                  style={{
+                    width: "6px",
+                    height: "6px",
+                    borderRadius: "50%",
+                    backgroundColor: isOpen ? "#3b82f6" : connected ? "#10b981" : "#52525b",
+                    boxShadow: connected && !isOpen ? "0 0 6px rgba(16, 185, 129, 0.7)" : "none",
+                  }}
+                />
+                {isOpen ? `${AGENT_LABELS[agent]} 닫기` : AGENT_LABELS[agent]}
+              </button>
+            );
+          })}
+
           <button
-            className="btn btn-tool"
+            className="btn"
+            disabled={isRunning}
             onClick={handleClearSessions}
-            title="로컬에 격리 저장된 AI 로그인 쿠키/세션 즉시 파기"
+            title="로컬 보안 세션 파기"
+            style={{ color: "#71717a" }}
           >
-            세션 초기화
+            Reset
           </button>
-          <button
-            className={`btn ${showLogins ? "btn-danger" : ""}`}
-            onClick={handleToggleLoginView}
-          >
-            {showLogins ? "로그인 창 닫기" : "AI 계정 연결"}
-          </button>
+
+          <div className="win-controls">
+            <button
+              className="win-btn"
+              onClick={() => invoke("window_control", { action: "minimize" })}
+              title="Minimize"
+            >
+              <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.4">
+                <line x1="2" y1="6" x2="10" y2="6" />
+              </svg>
+            </button>
+            <button
+              className="win-btn"
+              onClick={() => invoke("window_control", { action: "maximize" })}
+              title="Maximize"
+            >
+              <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.4">
+                <rect x="2" y="2" width="8" height="8" rx="1" />
+              </svg>
+            </button>
+            <button
+              className="win-btn close"
+              onClick={() => invoke("window_control", { action: "close" })}
+              title="Close"
+            >
+              <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.4">
+                <line x1="2.5" y1="2.5" x2="9.5" y2="9.5" />
+                <line x1="9.5" y1="2.5" x2="2.5" y2="9.5" />
+              </svg>
+            </button>
+          </div>
         </div>
       </header>
 
-      {!showLogins && (
-        <>
-          {/* 에이전트 라인업 & 파이프라인 상태 바 */}
-          <div className="control-bar">
-            <div className="agent-group">
-              <span className="group-label commander">총괄</span>
-              <div className="agent-pills">
-                {ALL_AGENTS.map((agent) => (
-                  <button
-                    key={agent}
-                    className={`agent-chip ${commander === agent ? "selected-commander" : ""}`}
-                    onClick={() => handleSelectCommander(agent)}
-                    disabled={isRunning}
-                  >
-                    {AGENT_LABELS[agent]}
-                  </button>
-                ))}
-              </div>
-              <label className="checkbox-label">
-                <input
-                  type="checkbox"
-                  checked={commanderSelfWork}
-                  onChange={(e) => setCommanderSelfWork(e.target.checked)}
-                  disabled={isRunning}
-                />
-                직접 구현 참여
-              </label>
-
-              <span style={{ color: "#27272a" }}>|</span>
-
-              <span className="group-label worker">팀원</span>
-              <div className="agent-pills">
-                {ALL_AGENTS.filter((a) => a !== commander).map((agent) => (
-                  <button
-                    key={agent}
-                    className={`agent-chip ${enabledWorkers[agent] ? "selected-worker" : ""}`}
-                    onClick={() => toggleWorker(agent)}
-                    disabled={isRunning}
-                  >
-                    {AGENT_LABELS[agent]}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* 단계 인디케이터 */}
-            <div className="pipeline-steps">
-              <span className={`step-badge ${stepStage === "planning" ? "active" : ["coding", "deploying", "done"].includes(stepStage) ? "done" : ""}`}>
-                1. 전략 설계
-              </span>
-              <span>→</span>
-              <span className={`step-badge ${stepStage === "coding" ? "active" : ["deploying", "done"].includes(stepStage) ? "done" : ""}`}>
-                2. 병렬 구현
-              </span>
-              <span>→</span>
-              <span className={`step-badge ${stepStage === "deploying" ? "active" : stepStage === "done" ? "done" : ""}`}>
-                3. 로컬 배포
-              </span>
-            </div>
-          </div>
-
-          {/* 미션 입력 박스 */}
-          <div className="mission-box">
-            <textarea
-              className="mission-input"
-              rows={2}
-              placeholder="무엇을 만들까요? 목표를 입력하면 설계부터 코드/3D 모델 생성, 로컬 앱 자동 실행까지 한 번에 완료됩니다. (Enter: 실행 / Shift+Enter: 줄바꿈)"
-              value={mission}
-              onChange={(e) => setMission(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey && !isRunning) {
-                  e.preventDefault();
-                  handleStartCommand();
-                }
+      {/* 단일 인증 모달 백드롭 + 티타늄 프레임 */}
+      {authModalAgent && (
+        <div
+          onClick={() => focusAuthModal(null)}
+          style={{
+            position: "fixed",
+            inset: 0,
+            top: "48px",
+            backgroundColor: "rgba(0, 0, 0, 0.86)",
+            backdropFilter: "blur(8px)",
+            zIndex: 40,
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              position: "fixed",
+              top: `${modalTop}px`,
+              left: "50%",
+              transform: "translateX(-50%)",
+              width: `${modalW + 2}px`,
+              height: `${totalModalH + 2}px`,
+              backgroundColor: "#09090b",
+              border: "1px solid #27272a",
+              borderRadius: "12px",
+              boxShadow: "0 24px 60px rgba(0, 0, 0, 0.92)",
+              overflow: "hidden",
+              display: "flex",
+              flexDirection: "column",
+            }}
+          >
+            <div
+              style={{
+                height: "44px",
+                minHeight: "44px",
+                padding: "0 14px",
+                backgroundColor: "#0c0c0f",
+                borderBottom: "1px solid #1f1f23",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                fontSize: "12px",
               }}
-            />
-            {!isRunning ? (
-              <button className="btn btn-primary mission-submit" onClick={handleStartCommand}>
-                실행
-              </button>
-            ) : (
-              <button className="btn btn-danger mission-submit" onClick={handleStop}>
-                중지
-              </button>
-            )}
-          </div>
-
-          {/* 실시간 진행 & 결과 워크스페이스 */}
-          <div className="workspace-grid">
-            {/* 왼쪽: 커맨더 판단 로그 */}
-            <section className="panel commander-panel">
-              <div className="panel-header">
-                <div className="panel-title blue">
-                  <span>PLAN · {AGENT_LABELS[commander]}</span>
-                </div>
-                <span className="role-tag">자율 설계 로그</span>
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                <span
+                  style={{
+                    width: "7px",
+                    height: "7px",
+                    borderRadius: "50%",
+                    backgroundColor: authConnected[authModalAgent] ? "#10b981" : "#f59e0b",
+                  }}
+                />
+                <strong style={{ color: "#fafafa", letterSpacing: "0.04em" }}>
+                  {AGENT_LABELS[authModalAgent]}
+                </strong>
+                <span style={{ color: "#71717a" }}>· Isolated Local Vault</span>
               </div>
-              <pre className="code-viewer">{commanderPlanLog}</pre>
-            </section>
 
-            {/* 오른쪽: 자동 구현 산출물 */}
-            <section className="workers-column">
-              {workerTasks.length === 0 ? (
-                <div className="empty-state">
-                  <strong style={{ color: "#a1a1aa", fontSize: "14px" }}>실행 대기 중</strong>
-                  <span>위 입력창에 목표를 적고 실행하면 각 AI가 생성한 코드와 3D 스크립트가 이곳에 표시됩니다.</span>
-                </div>
-              ) : (
-                workerTasks.map((task) => {
-                  const isCommanderCard = task.agent === commander;
-                  return (
-                    <div
-                      key={task.agent}
-                      className={`worker-card ${isCommanderCard ? "is-commander" : ""}`}
-                    >
-                      <div className="panel-header">
-                        <div className={`panel-title ${isCommanderCard ? "blue" : "green"}`}>
-                          <span>
-                            {isCommanderCard
-                              ? `COMMANDER · ${AGENT_LABELS[task.agent]}`
-                              : `WORKER · ${AGENT_LABELS[task.agent]}`}
-                          </span>
-                          <span className="role-tag">{task.assignedRole}</span>
-                        </div>
-                        <button
-                          className="copy-btn"
-                          onClick={() => handleCopyCode(task.agent, task.output)}
-                        >
-                          {copiedAgent === task.agent ? "복사됨" : "코드 복사"}
-                        </button>
-                      </div>
-
-                      <pre className="code-viewer">{task.output}</pre>
-
-                      {/* 피드백 수정 후 자동 재배포 */}
-                      <div className="feedback-bar">
-                        <input
-                          className="feedback-input"
-                          type="text"
-                          placeholder={`${AGENT_LABELS[task.agent]} 결과물 수정 지시 후 Enter (수정 후 자동 재배포)`}
-                          value={task.feedbackInput}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setWorkerTasks((prev) =>
-                              prev.map((t) => (t.agent === task.agent ? { ...t, feedbackInput: val } : t))
-                            );
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" && !isRunning) {
-                              handleSendFeedback(task.agent);
-                            }
-                          }}
-                        />
-                        <button
-                          className="btn"
-                          disabled={isRunning}
-                          onClick={() => handleSendFeedback(task.agent)}
-                        >
-                          수정 반영
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </section>
+              <button
+                className="btn"
+                style={{ padding: "0 10px", height: "24px", fontSize: "11px" }}
+                onClick={() => focusAuthModal(null)}
+              >
+                완료 (ESC)
+              </button>
+            </div>
           </div>
-        </>
+        </div>
       )}
+
+      {/* 컨트롤 바 */}
+      <div className="control-bar">
+        <div className="agent-group">
+          <span className="group-label">Commander</span>
+          <div className="agent-pills">
+            {ALL_AGENTS.map((agent) => (
+              <button
+                key={agent}
+                className={`agent-chip ${commander === agent ? "selected-commander" : ""}`}
+                onClick={() => handleSelectCommander(agent)}
+                disabled={isRunning}
+              >
+                {AGENT_LABELS[agent]}
+              </button>
+            ))}
+          </div>
+          <label className="checkbox-label">
+            <input
+              type="checkbox"
+              checked={commanderSelfWork}
+              onChange={(e) => setCommanderSelfWork(e.target.checked)}
+              disabled={isRunning}
+            />
+            직접 구현 참여
+          </label>
+
+          <span style={{ color: "rgba(255,255,255,0.08)" }}>|</span>
+
+          <span className="group-label">Workers</span>
+          <div className="agent-pills">
+            {ALL_AGENTS.filter((a) => a !== commander).map((agent) => (
+              <button
+                key={agent}
+                className={`agent-chip ${enabledWorkers[agent] ? "selected-worker" : ""}`}
+                onClick={() => toggleWorker(agent)}
+                disabled={isRunning}
+              >
+                {AGENT_LABELS[agent]}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="pipeline-steps">
+          <span className={`step-badge ${stepStage === "planning" ? "active" : ["coding", "deploying", "done"].includes(stepStage) ? "done" : ""}`}>
+            01 · Plan
+          </span>
+          <span>→</span>
+          <span className={`step-badge ${stepStage === "coding" ? "active" : ["deploying", "done"].includes(stepStage) ? "done" : ""}`}>
+            02 · Execute
+          </span>
+          <span>→</span>
+          <span className={`step-badge ${stepStage === "deploying" ? "active" : stepStage === "done" ? "done" : ""}`}>
+            03 · Deploy
+          </span>
+        </div>
+      </div>
+
+      {/* 미션 입력 허브 */}
+      <div className="mission-box">
+        <textarea
+          className="mission-input"
+          rows={2}
+          placeholder="무엇을 만들까요? 목표를 입력하면 설계부터 코드/3D 모델 생성, 로컬 앱 자동 실행까지 한 번에 완료됩니다. (Enter: 실행 / Shift+Enter: 줄바꿈)"
+          value={mission}
+          onChange={(e) => setMission(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey && !isRunning) {
+              e.preventDefault();
+              handleStartCommand();
+            }
+          }}
+        />
+        {!isRunning ? (
+          <button className="btn btn-primary mission-submit" onClick={handleStartCommand}>
+            Run
+          </button>
+        ) : (
+          <button className="btn btn-danger mission-submit" onClick={handleStop}>
+            Stop
+          </button>
+        )}
+      </div>
+
+      {/* 워크스페이스 그리드 */}
+      <div className="workspace-grid">
+        <section className="panel commander-panel">
+          <div className="panel-header">
+            <div className="panel-title">
+              <span>PLAN · {AGENT_LABELS[commander]}</span>
+            </div>
+            <span className="role-tag">Architecture</span>
+          </div>
+          <pre className="code-viewer">{commanderPlanLog}</pre>
+        </section>
+
+        <section className="workers-column">
+          {workerTasks.length === 0 ? (
+            <div className="empty-state">
+              <strong style={{ color: "#a1a1aa", fontSize: "13px" }}>Ready to Orchestrate</strong>
+              <span>목표를 입력하고 Run을 누르면 각 AI가 생성한 코드와 3D 스크립트가 이곳에 표시됩니다.</span>
+            </div>
+          ) : (
+            workerTasks.map((task) => {
+              const isCommanderCard = task.agent === commander;
+              return (
+                <div
+                  key={task.agent}
+                  className={`worker-card ${isCommanderCard ? "is-commander" : ""}`}
+                >
+                  <div className="panel-header">
+                    <div className="panel-title">
+                      <span>
+                        {isCommanderCard
+                          ? `COMMANDER · ${AGENT_LABELS[task.agent]}`
+                          : `WORKER · ${AGENT_LABELS[task.agent]}`}
+                      </span>
+                      <span className="role-tag">{task.assignedRole}</span>
+                    </div>
+                    <button
+                      className="copy-btn"
+                      onClick={() => handleCopyCode(task.agent, task.output)}
+                    >
+                      {copiedAgent === task.agent ? "Copied" : "Copy"}
+                    </button>
+                  </div>
+
+                  <pre className="code-viewer">{task.output}</pre>
+
+                  <div className="feedback-bar">
+                    <input
+                      className="feedback-input"
+                      type="text"
+                      placeholder={`${AGENT_LABELS[task.agent]} 결과물 수정 지시 후 Enter (수정 후 자동 재배포)`}
+                      value={task.feedbackInput}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setWorkerTasks((prev) =>
+                          prev.map((t) => (t.agent === task.agent ? { ...t, feedbackInput: val } : t))
+                        );
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !isRunning) {
+                          handleSendFeedback(task.agent);
+                        }
+                      }}
+                    />
+                    <button
+                      className="btn"
+                      disabled={isRunning}
+                      onClick={() => handleSendFeedback(task.agent)}
+                    >
+                      Refine
+                    </button>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </section>
+      </div>
     </div>
   );
 }

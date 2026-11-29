@@ -98,6 +98,47 @@ async fn clear_agent_sessions(app: tauri::AppHandle) -> Result<String, String> {
     Ok("모든 AI 세션 쿠키 및 로컬 캐시가 파기되고 초기화되었습니다.".to_string())
 }
 
+#[tauri::command]
+async fn check_auth_status(app: tauri::AppHandle) -> Result<String, String> {
+    for agent in ["gemini", "chatgpt", "claude"] {
+        let label = format!("webview-{}", agent);
+        if let Some(wv) = app.get_webview(&label) {
+            let script = format!(
+                r#"
+                (function() {{
+                    const hasEditor = !!document.querySelector('div[contenteditable="true"], textarea#prompt-textarea, rich-textarea');
+                    const isLoginPage = location.pathname.includes('/login') || location.pathname.includes('/auth') || !!document.querySelector('input[type="password"]');
+                    const status = (hasEditor && !isLoginPage) ? "1" : "0";
+                    document.title = "__JAUTH__:{agent}:" + status;
+                }})();
+                "#
+            );
+            let _ = wv.eval(&script);
+        }
+    }
+    Ok("ok".to_string())
+}
+
+#[tauri::command]
+fn window_control(window: tauri::Window, action: String) {
+    match action.as_str() {
+        "minimize" => {
+            let _ = window.minimize();
+        }
+        "maximize" => {
+            if window.is_maximized().unwrap_or(false) {
+                let _ = window.unmaximize();
+            } else {
+                let _ = window.maximize();
+            }
+        }
+        "close" => {
+            let _ = window.close();
+        }
+        _ => {}
+    }
+}
+
 fn verify_non_blender_file(file_path: &Path, ext: &str) -> Option<String> {
     match ext {
         "json" => {
@@ -138,7 +179,6 @@ fn verify_non_blender_file(file_path: &Path, ext: &str) -> Option<String> {
     }
 }
 
-// 올 오토 배포 엔진: 산출물 분석 -> 통합 무결성 검증(Blender + 코드) -> 자동 실행
 #[tauri::command]
 fn auto_deploy_outputs(mission: String, outputs: Vec<(String, String)>) -> Result<DeployResult, String> {
     let ts = SystemTime::now()
@@ -165,7 +205,7 @@ fn auto_deploy_outputs(mission: String, outputs: Vec<(String, String)>) -> Resul
 
     let mut code_files_count = 0;
     let mut blender_script_info: Option<(String, String)> = None;
-    let mut generated_files: Vec<(String, PathBuf, String)> = Vec::new(); // (agent, path, ext)
+    let mut generated_files: Vec<(String, PathBuf, String)> = Vec::new();
 
     for (agent_name, raw_text) in &outputs {
         let mut rest = raw_text.as_str();
@@ -230,7 +270,6 @@ fn auto_deploy_outputs(mission: String, outputs: Vec<(String, String)>) -> Resul
         }
     }
 
-    // 0) 일반 코드 파일(Python, JS, JSON) 사전 문법 검증 -> 오류 시 자가 복구 트리거
     for (owner_agent, file_path, ext) in &generated_files {
         if let Some(err_msg) = verify_non_blender_file(file_path, ext) {
             return Ok(DeployResult {
@@ -248,7 +287,6 @@ fn auto_deploy_outputs(mission: String, outputs: Vec<(String, String)>) -> Resul
 
     let mut actions_done: Vec<String> = Vec::new();
 
-    // 1) Blender 3D 코드가 있으면 백그라운드 사전 검증 후 GUI 실행
     if let Some((bpy_agent, mut bpy_code)) = blender_script_info {
         bpy_code = bpy_code.replace("bpy.ops.wm.read_factory_settings", "# disabled: read_factory_settings");
         let script_path = base_dir.join("auto_scene.py");
@@ -337,7 +375,6 @@ if bpy.context.screen:
         }
     }
 
-    // 2) 일반 코드 파일이 1개 이상 있으면 VS Code 프로젝트 자동 오픈
     if code_files_count > 0 {
         let mut c = Command::new("cmd");
         c.args(["/C", "code"]);
@@ -415,7 +452,12 @@ fn detect_extension(fence_lang: &str, raw_response: &str, code: &str) -> &'stati
 }
 
 #[tauri::command]
-async fn set_ai_webviews_visibility(app: tauri::AppHandle, visible: bool, width: f64, height: f64) -> Result<String, String> {
+async fn focus_single_agent_webview(
+    app: tauri::AppHandle,
+    target_agent: Option<String>,
+    width: f64,
+    height: f64,
+) -> Result<String, String> {
     let window = app
         .windows()
         .values()
@@ -423,28 +465,35 @@ async fn set_ai_webviews_visibility(app: tauri::AppHandle, visible: bool, width:
         .cloned()
         .ok_or("활성화된 앱 창이 없습니다.")?;
 
-    let top_offset = 65.0;
-    let w = if width > 300.0 { width } else { 1200.0 };
-    let h = if height > 300.0 { height } else { 800.0 };
-    let panel_width = w / 3.0;
-    let panel_height = h - top_offset;
+    let w = if width > 400.0 { width } else { 1200.0 };
+    let h = if height > 400.0 { height } else { 800.0 };
+
+    let modal_w = (w * 0.46).clamp(460.0, 580.0);
+    let header_h = 44.0;
+    let total_modal_h = (h - 120.0).clamp(500.0, 720.0);
+    let webview_h = total_modal_h - header_h;
+
+    let modal_x = (w - modal_w) / 2.0;
+    let modal_y = ((h - total_modal_h) / 2.0).max(60.0) + header_h;
 
     let targets = [
-        ("webview-claude", "https://claude.ai", 0.0),
-        ("webview-gemini", "https://gemini.google.com", panel_width),
-        ("webview-chatgpt", "https://chatgpt.com", panel_width * 2.0),
+        ("claude", "webview-claude", "https://claude.ai"),
+        ("gemini", "webview-gemini", "https://gemini.google.com"),
+        ("chatgpt", "webview-chatgpt", "https://chatgpt.com"),
     ];
 
-    for (label, url, x_pos) in targets {
-        let target_pos = if visible {
-            LogicalPosition::new(x_pos, top_offset)
+    for (key, label, url) in targets {
+        let is_selected = target_agent.as_deref() == Some(key);
+
+        let target_pos = if is_selected {
+            LogicalPosition::new(modal_x, modal_y)
         } else {
-            LogicalPosition::new(-3000.0, top_offset)
+            LogicalPosition::new(-3500.0, 80.0)
         };
-        let target_size = if visible {
-            LogicalSize::new(panel_width, panel_height)
+        let target_size = if is_selected {
+            LogicalSize::new(modal_w, webview_h)
         } else {
-            LogicalSize::new(900.0, 700.0)
+            LogicalSize::new(960.0, 720.0)
         };
 
         if let Some(existing) = app.get_webview(label) {
@@ -452,13 +501,34 @@ async fn set_ai_webviews_visibility(app: tauri::AppHandle, visible: bool, width:
             let _ = existing.set_size(target_size);
         } else {
             let app_clone = app.clone();
-            let agent_key = label.replace("webview-", "");
+            let app_esc_clone = app.clone();
+            let app_auth_clone = app.clone();
+            let agent_key = key.to_string();
             let chunk_buffer: Arc<Mutex<HashMap<usize, String>>> = Arc::new(Mutex::new(HashMap::new()));
             let isolated_dir = get_isolated_profile_dir(&agent_key);
 
             let builder = WebviewBuilder::new(label, WebviewUrl::External(url.parse().unwrap()))
                 .data_directory(isolated_dir)
+                .initialization_script(
+                    r#"
+                    window.addEventListener('keydown', function(e) {
+                        if (e.key === 'Escape') {
+                            document.title = '__JCLOSE_MODAL__:' + Date.now();
+                        }
+                    }, true);
+                    "#,
+                )
                 .on_document_title_changed(move |_wv, title| {
+                    if title.starts_with("__JCLOSE_MODAL__:") {
+                        let _ = app_esc_clone.emit("close-auth-modal", ());
+                        return;
+                    }
+
+                    if let Some(rest) = title.strip_prefix("__JAUTH__:") {
+                        let _ = app_auth_clone.emit("agent-auth-status", rest.to_string());
+                        return;
+                    }
+
                     if let Some(rest) = title.strip_prefix("__JCHUNK__:") {
                         let parts: Vec<&str> = rest.splitn(3, ':').collect();
                         if parts.len() == 3 {
@@ -501,10 +571,9 @@ async fn set_ai_webviews_visibility(app: tauri::AppHandle, visible: bool, width:
         }
     }
 
-    Ok(if visible {
-        "격리된 보안 세션 로그인 창 표시됨 (100% 로컬 저장)".to_string()
-    } else {
-        "올 오토 자율 지휘 대기 중 · 로컬 세션 격리 보호됨".to_string()
+    Ok(match target_agent {
+        Some(ag) => format!("{} 보안 세션 인증 중 · ESC 또는 닫기 버튼으로 복귀", ag.to_uppercase()),
+        None => "시스템 준비 완료 · 자율 지휘 대기 중".to_string(),
     })
 }
 
@@ -627,10 +696,12 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             launch_local_tool,
             auto_deploy_outputs,
-            set_ai_webviews_visibility,
+            focus_single_agent_webview,
             execute_custom_step,
             sync_ai_outputs,
-            clear_agent_sessions
+            clear_agent_sessions,
+            check_auth_status,
+            window_control
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
