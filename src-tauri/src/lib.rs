@@ -3,7 +3,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,6 +21,15 @@ pub struct DeployResult {
     pub message: String,
     pub failed_agent: Option<String>,
     pub error_log: Option<String>,
+}
+
+fn get_isolated_profile_dir(agent_label: &str) -> PathBuf {
+    let base = env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| env::temp_dir());
+    let dir = base.join("Triduo").join("isolated_sessions").join(agent_label);
+    let _ = fs::create_dir_all(&dir);
+    dir
 }
 
 fn find_blender_executable() -> Option<PathBuf> {
@@ -69,7 +78,67 @@ fn launch_local_tool(tool: String) -> Result<String, String> {
         .map_err(|e| format!("{} 실행 실패: {}", tool, e))
 }
 
-// 올 오토 배포 엔진: 산출물 분석 -> 백그라운드 무결성 검증 -> Blender 자동 렌더링 + VS Code 프로젝트 오픈
+#[tauri::command]
+async fn clear_agent_sessions(app: tauri::AppHandle) -> Result<String, String> {
+    let targets = [
+        ("webview-claude", "https://claude.ai"),
+        ("webview-gemini", "https://gemini.google.com"),
+        ("webview-chatgpt", "https://chatgpt.com"),
+    ];
+
+    for (label, url) in targets {
+        if let Some(wv) = app.get_webview(label) {
+            let _ = wv.clear_all_browsing_data();
+            let _ = wv.eval("localStorage.clear(); sessionStorage.clear();");
+            if let Ok(parsed_url) = url.parse() {
+                let _ = wv.navigate(parsed_url);
+            }
+        }
+    }
+    Ok("모든 AI 세션 쿠키 및 로컬 캐시가 파기되고 초기화되었습니다.".to_string())
+}
+
+fn verify_non_blender_file(file_path: &Path, ext: &str) -> Option<String> {
+    match ext {
+        "json" => {
+            if let Ok(content) = fs::read_to_string(file_path) {
+                if let Err(e) = serde_json::from_str::<serde_json::Value>(&content) {
+                    return Some(format!("JSON 문법 오류 ({}): {}", file_path.display(), e));
+                }
+            }
+            None
+        }
+        "py" => {
+            if let Ok(output) = Command::new("python")
+                .args(["-m", "py_compile"])
+                .arg(file_path)
+                .output()
+            {
+                if !output.status.success() {
+                    let err = String::from_utf8_lossy(&output.stderr).to_string();
+                    return Some(format!("Python 문법 오류:\n{}", err));
+                }
+            }
+            None
+        }
+        "js" | "mjs" | "cjs" => {
+            if let Ok(output) = Command::new("node")
+                .arg("--check")
+                .arg(file_path)
+                .output()
+            {
+                if !output.status.success() {
+                    let err = String::from_utf8_lossy(&output.stderr).to_string();
+                    return Some(format!("JavaScript 문법 오류:\n{}", err));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+// 올 오토 배포 엔진: 산출물 분석 -> 통합 무결성 검증(Blender + 코드) -> 자동 실행
 #[tauri::command]
 fn auto_deploy_outputs(mission: String, outputs: Vec<(String, String)>) -> Result<DeployResult, String> {
     let ts = SystemTime::now()
@@ -96,6 +165,7 @@ fn auto_deploy_outputs(mission: String, outputs: Vec<(String, String)>) -> Resul
 
     let mut code_files_count = 0;
     let mut blender_script_info: Option<(String, String)> = None;
+    let mut generated_files: Vec<(String, PathBuf, String)> = Vec::new(); // (agent, path, ext)
 
     for (agent_name, raw_text) in &outputs {
         let mut rest = raw_text.as_str();
@@ -104,6 +174,7 @@ fn auto_deploy_outputs(mission: String, outputs: Vec<(String, String)>) -> Resul
         while let Some(start_idx) = rest.find("```") {
             let before_block = &rest[..start_idx];
             let after_ticks = &rest[start_idx + 3..];
+            let first_line_lang = after_ticks.lines().next().unwrap_or("").trim().to_lowercase();
             let code_start = after_ticks.find('\n').map(|i| i + 1).unwrap_or(0);
             let body = &after_ticks[code_start..];
 
@@ -114,7 +185,8 @@ fn auto_deploy_outputs(mission: String, outputs: Vec<(String, String)>) -> Resul
                     .iter()
                     .position(|l| {
                         let t = l.trim();
-                        !["python", "py", "lua", "ts", "tsx", "js", "rust", "json"].contains(&t) && !t.is_empty()
+                        !["python", "py", "lua", "luau", "ts", "tsx", "js", "rust", "json"].contains(&t)
+                            && !t.is_empty()
                     })
                     .unwrap_or(0);
                 extracted = lines[clean_start..].join("\n");
@@ -122,8 +194,8 @@ fn auto_deploy_outputs(mission: String, outputs: Vec<(String, String)>) -> Resul
                 if !extracted.trim().is_empty() {
                     block_idx += 1;
 
-                    // Blender 3D 스크립트 및 작성 에이전트 감지
-                    if extracted.contains("import bpy") || extracted.contains("bpy.ops.") {
+                    let is_blender = extracted.contains("import bpy") || extracted.contains("bpy.ops.");
+                    if is_blender {
                         blender_script_info = Some((agent_name.clone(), extracted.clone()));
                     }
 
@@ -131,7 +203,7 @@ fn auto_deploy_outputs(mission: String, outputs: Vec<(String, String)>) -> Resul
                     let target_file = if let Some(rel) = custom_rel_path {
                         base_dir.join(rel)
                     } else {
-                        let ext = detect_extension(raw_text, &extracted);
+                        let ext = detect_extension(&first_line_lang, raw_text, &extracted);
                         base_dir.join(format!("{}_{}.{}", agent_name.to_lowercase(), block_idx, ext))
                     };
 
@@ -140,6 +212,15 @@ fn auto_deploy_outputs(mission: String, outputs: Vec<(String, String)>) -> Resul
                     }
                     fs::write(&target_file, &extracted).map_err(|e| format!("파일 저장 실패: {}", e))?;
                     code_files_count += 1;
+
+                    if !is_blender {
+                        let ext = target_file
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("txt")
+                            .to_lowercase();
+                        generated_files.push((agent_name.clone(), target_file, ext));
+                    }
                 }
 
                 rest = &body[end_idx + 3..];
@@ -149,11 +230,26 @@ fn auto_deploy_outputs(mission: String, outputs: Vec<(String, String)>) -> Resul
         }
     }
 
+    // 0) 일반 코드 파일(Python, JS, JSON) 사전 문법 검증 -> 오류 시 자가 복구 트리거
+    for (owner_agent, file_path, ext) in &generated_files {
+        if let Some(err_msg) = verify_non_blender_file(file_path, ext) {
+            return Ok(DeployResult {
+                success: false,
+                message: format!(
+                    "코드 문법 오류 감지 ({} · {}) -> 자동 복구 시작",
+                    owner_agent.to_uppercase(),
+                    file_path.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                failed_agent: Some(owner_agent.clone()),
+                error_log: Some(err_msg),
+            });
+        }
+    }
+
     let mut actions_done: Vec<String> = Vec::new();
 
     // 1) Blender 3D 코드가 있으면 백그라운드 사전 검증 후 GUI 실행
-if let Some((bpy_agent, mut bpy_code)) = blender_script_info {
-        // AI 코드 안에 read_factory_settings가 들어있으면 기본 큐브를 부활시키므로 주석 처리
+    if let Some((bpy_agent, mut bpy_code)) = blender_script_info {
         bpy_code = bpy_code.replace("bpy.ops.wm.read_factory_settings", "# disabled: read_factory_settings");
         let script_path = base_dir.join("auto_scene.py");
 
@@ -196,6 +292,7 @@ if bpy.context.screen:
 "#,
             raw_py_str = serde_json::to_string(&bpy_code).unwrap_or_else(|_| "\"\"".to_string())
         );
+
         if let Some(blender_exe) = find_blender_executable() {
             let verify_path = base_dir.join("_verify_scene.py");
             let _ = fs::write(&verify_path, &verify_script);
@@ -239,13 +336,14 @@ if bpy.context.screen:
             actions_done.push("Blender 3D 검증 및 자동 렌더링 시작".to_string());
         }
     }
+
     // 2) 일반 코드 파일이 1개 이상 있으면 VS Code 프로젝트 자동 오픈
     if code_files_count > 0 {
         let mut c = Command::new("cmd");
         c.args(["/C", "code"]);
         c.arg(&base_dir);
         let _ = c.spawn();
-        actions_done.push(format!("VS Code 프로젝트({}개 파일) 자동 오픈", code_files_count));
+        actions_done.push(format!("VS Code 프로젝트({}개 파일) 무결성 검증 및 오픈", code_files_count));
     }
 
     let msg = if actions_done.is_empty() {
@@ -291,17 +389,28 @@ fn extract_file_path_hint(before_text: &str, code: &str) -> Option<String> {
     None
 }
 
-fn detect_extension(raw_response: &str, code: &str) -> &'static str {
-    if raw_response.contains("```lua") || code.contains("game:GetService") || code.contains("local function") {
-        "lua"
-    } else if raw_response.contains("```python") || code.contains("import bpy") || code.contains("def ") {
-        "py"
-    } else if raw_response.contains("```rust") || code.contains("fn main()") {
-        "rs"
-    } else if raw_response.contains("```tsx") {
-        "tsx"
-    } else {
-        "ts"
+fn detect_extension(fence_lang: &str, raw_response: &str, code: &str) -> &'static str {
+    match fence_lang {
+        "lua" | "luau" => "lua",
+        "python" | "py" => "py",
+        "rust" | "rs" => "rs",
+        "tsx" => "tsx",
+        "ts" | "typescript" => "ts",
+        "js" | "javascript" => "js",
+        "json" => "json",
+        _ => {
+            if raw_response.contains("```lua") || code.contains("game:GetService") || code.contains("local function") {
+                "lua"
+            } else if raw_response.contains("```python") || code.contains("import bpy") || code.contains("def ") {
+                "py"
+            } else if raw_response.contains("```rust") || code.contains("fn main()") {
+                "rs"
+            } else if raw_response.contains("```tsx") {
+                "tsx"
+            } else {
+                "ts"
+            }
+        }
     }
 }
 
@@ -345,8 +454,10 @@ async fn set_ai_webviews_visibility(app: tauri::AppHandle, visible: bool, width:
             let app_clone = app.clone();
             let agent_key = label.replace("webview-", "");
             let chunk_buffer: Arc<Mutex<HashMap<usize, String>>> = Arc::new(Mutex::new(HashMap::new()));
+            let isolated_dir = get_isolated_profile_dir(&agent_key);
 
             let builder = WebviewBuilder::new(label, WebviewUrl::External(url.parse().unwrap()))
+                .data_directory(isolated_dir)
                 .on_document_title_changed(move |_wv, title| {
                     if let Some(rest) = title.strip_prefix("__JCHUNK__:") {
                         let parts: Vec<&str> = rest.splitn(3, ':').collect();
@@ -391,9 +502,9 @@ async fn set_ai_webviews_visibility(app: tauri::AppHandle, visible: bool, width:
     }
 
     Ok(if visible {
-        "로그인 창 표시됨".to_string()
+        "격리된 보안 세션 로그인 창 표시됨 (100% 로컬 저장)".to_string()
     } else {
-        "올 오토 자율 지휘 대기 중".to_string()
+        "올 오토 자율 지휘 대기 중 · 로컬 세션 격리 보호됨".to_string()
     })
 }
 
@@ -470,11 +581,13 @@ async fn sync_ai_outputs(app: tauri::AppHandle, target_agent: Option<String>) ->
                     const candidates = document.querySelectorAll('model-response, [data-message-author-role="assistant"], .font-claude-message, .markdown, main article');
                     if (candidates.length === 0) return;
 
+                    const origTitle = document.title;
                     const lastNode = candidates[candidates.length - 1].cloneNode(true);
                     lastNode.querySelectorAll('pre').forEach(pre => {
                         const codeEl = pre.querySelector('code');
+                        const langClass = codeEl ? (codeEl.className.match(/language-(\w+)/)?.[1] || "") : "";
                         const rawCode = codeEl ? codeEl.textContent : pre.textContent;
-                        pre.textContent = "\n```python\n" + rawCode.trim() + "\n```\n";
+                        pre.textContent = "\n```" + langClass + "\n" + rawCode.trim() + "\n```\n";
                     });
 
                     const extracted = (lastNode.textContent || "").trim();
@@ -493,6 +606,9 @@ async fn sync_ai_outputs(app: tauri::AppHandle, target_agent: Option<String>) ->
                         const slice = fullB64.slice(i * chunkSize, (i + 1) * chunkSize);
                         setTimeout(() => {
                             document.title = `__JCHUNK__:${i}:${total}:${slice}`;
+                            if (i === total - 1) {
+                                setTimeout(() => { document.title = origTitle; }, 60);
+                            }
                         }, i * 80);
                     }
                 })();
@@ -513,7 +629,8 @@ pub fn run() {
             auto_deploy_outputs,
             set_ai_webviews_visibility,
             execute_custom_step,
-            sync_ai_outputs
+            sync_ai_outputs,
+            clear_agent_sessions
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

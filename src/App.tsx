@@ -98,6 +98,16 @@ function App() {
     }
   }
 
+  async function handleClearSessions() {
+    if (!window.confirm("저장된 Gemini, ChatGPT, Claude 로그인 세션과 쿠키를 모두 삭제할까요?")) return;
+    try {
+      const res = await invoke<string>("clear_agent_sessions");
+      setStatus(res);
+    } catch (err) {
+      setStatus(`세션 초기화 오류: ${err}`);
+    }
+  }
+
   useEffect(() => {
     updateWebviews(false);
 
@@ -293,7 +303,7 @@ function App() {
 
       const workerNames = otherWorkers.map((w) => `"${w}"`).join(", ");
       const participantNames = participants.map((p) => `"${p}"`).join(", ");
-      const fileRule = `모든 코드 블록의 첫 줄에는 반드시 저장할 상대 파일 경로 주석을 적어라 (예: // file: src/main.ts 또는 -- file: ServerScriptService/Main.lua 또는 # file: scripts/model.py). Blender Python(bpy) 스크립트를 작성할 때는 반드시 최상단에 bpy.ops.wm.read_factory_settings(use_empty=True)를 호출하여 기본 큐브가 겹치지 않게 제거하라.`;
+      const fileRule = `모든 코드 블록의 첫 줄에는 반드시 저장할 상대 파일 경로 주석을 적어라 (예: // file: src/main.ts 또는 -- file: ServerScriptService/Main.lua 또는 # file: scripts/model.py).`;
 
       const commanderInstruction = `너는 이 프로젝트의 총괄 오케스트레이터다. 목표를 보고 아래 두 가지 방식 중 가장 효율적인 하나를 스스로 선택하라.
 
@@ -311,7 +321,7 @@ function App() {
     {
       "agent": "ai이름(소문자)",
       "role": "부여한 역할 한 줄 요약",
-      "prompt": "해당 AI에게 그대로 전달할 구체적인 코드 작성 지시문 (3D 모델링일 경우 'Blender Python(bpy) 코드만 작성하고 첫 줄에 bpy.ops.wm.read_factory_settings(use_empty=True)를 넣어 기본 큐브를 지워라'고 명시)"
+      "prompt": "해당 AI에게 그대로 전달할 구체적인 코드 작성 지시문 (3D 모델링일 경우 'Blender Python(bpy) 코드만 작성하라'고 명시)"
     }
   ]
 }
@@ -474,6 +484,13 @@ function App() {
             title="VS Code 즉시 실행"
           >
             VS Code 열기
+          </button>
+          <button
+            className="btn btn-tool"
+            onClick={handleClearSessions}
+            title="로컬에 격리 저장된 AI 로그인 쿠키/세션 즉시 파기"
+          >
+            세션 초기화
           </button>
           <button
             className={`btn ${showLogins ? "btn-danger" : ""}`}
