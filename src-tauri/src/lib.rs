@@ -1,13 +1,22 @@
-use base64::{engine::general_purpose, Engine as _};
+mod antigravity;
+mod browser_cli;
+
+use antigravity::GoogleConnection;
+use browser_cli::{BrowserCli, BROWSER_CLIS};
 use serde::Serialize;
-use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Emitter, Manager};
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 #[derive(Serialize, Clone)]
 pub struct AgentOutputPayload {
@@ -32,15 +41,6 @@ pub struct DeployResult {
     pub error_log: Option<String>,
     pub output_dir: String,
     pub artifacts: Vec<GeneratedArtifact>,
-}
-
-fn get_isolated_profile_dir(agent_label: &str) -> PathBuf {
-    let base = env::var("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| env::temp_dir());
-    let dir = base.join("Triduo").join("isolated_sessions").join(agent_label);
-    let _ = fs::create_dir_all(&dir);
-    dir
 }
 
 fn safe_join_under_base(base_dir: &Path, rel_str: &str) -> Option<PathBuf> {
@@ -148,43 +148,36 @@ fn launch_local_tool(tool: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn clear_agent_sessions(app: tauri::AppHandle) -> Result<String, String> {
-    let targets = [
-        ("webview-claude", "https://claude.ai"),
-        ("webview-gemini", "https://gemini.google.com"),
-        ("webview-chatgpt", "https://chatgpt.com"),
-    ];
-
-    for (label, url) in targets {
-        if let Some(wv) = app.get_webview_window(label) {
-            let _ = wv.clear_all_browsing_data();
-            let _ = wv.eval("localStorage.clear(); sessionStorage.clear();");
-            if let Ok(parsed_url) = url.parse() {
-                let _ = wv.navigate(parsed_url);
-            }
-        }
-    }
-    Ok("모든 AI 세션 쿠키 및 로컬 캐시가 파기되고 초기화되었습니다.".to_string())
+async fn setup_cli_agent(app: tauri::AppHandle, agent: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let progress = |message: &str| {
+            let _ = app.emit("agent-setup-status", message);
+        };
+        let result = if agent == "gemini" {
+            let data_dir = app.path().app_local_data_dir().map_err(|err| err.to_string())?;
+            app.state::<GoogleConnection>().connect(&data_dir, || {
+                progress("열린 브라우저에서 Google 계정으로 로그인하세요.");
+            })
+        } else {
+            BrowserCli::for_agent(&agent)?.connect(progress)
+        };
+        let flag = if result.is_ok() { "1" } else { "0" };
+        let _ = app.emit("agent-auth-status", format!("{agent}:{flag}"));
+        result.map(|()| format!("{} 연결 완료 · Run을 눌러 작업을 시작하세요.", agent.to_uppercase()))
+    }).await.map_err(|err| format!("계정 연결 작업 오류: {err}"))?
 }
 
 #[tauri::command]
 async fn check_auth_status(app: tauri::AppHandle) -> Result<String, String> {
-    for agent in ["gemini", "chatgpt", "claude"] {
-        let label = format!("webview-{}", agent);
-        if let Some(wv) = app.get_webview_window(&label) {
-            let script = format!(
-                r#"
-                (function() {{
-                    const hasEditor = !!document.querySelector('div[contenteditable="true"], textarea#prompt-textarea, rich-textarea');
-                    const isLoginPage = location.pathname.includes('/login') || location.pathname.includes('/auth') || !!document.querySelector('input[type="password"]');
-                    const status = (hasEditor && !isLoginPage) ? "1" : "0";
-                    document.title = "__JAUTH__:{agent}:" + status;
-                }})();
-                "#
-            );
-            let _ = wv.eval(&script);
+    tokio::task::spawn_blocking(move || {
+        if let Some(connected) = app.state::<GoogleConnection>().is_connected() {
+            let _ = app.emit("agent-auth-status", if connected { "gemini:1" } else { "gemini:0" });
         }
-    }
+        for cli in BROWSER_CLIS {
+            let status = if cli.is_signed_in() { "1" } else { "0" };
+            let _ = app.emit("agent-auth-status", format!("{}:{status}", cli.agent));
+        }
+    }).await.map_err(|err| format!("계정 상태 확인 오류: {err}"))?;
     Ok("ok".to_string())
 }
 
@@ -219,11 +212,12 @@ fn verify_non_blender_file(file_path: &Path, ext: &str) -> Option<String> {
             None
         }
         "py" => {
-            if let Ok(output) = Command::new("python")
-                .args(["-m", "py_compile"])
-                .arg(file_path)
-                .output()
-            {
+            let mut cmd = Command::new("python");
+            cmd.args(["-m", "py_compile"]).arg(file_path);
+            #[cfg(target_os = "windows")]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+
+            if let Ok(output) = cmd.output() {
                 if !output.status.success() {
                     let err = String::from_utf8_lossy(&output.stderr).to_string();
                     return Some(format!("Python 문법 오류:\n{}", err));
@@ -232,11 +226,12 @@ fn verify_non_blender_file(file_path: &Path, ext: &str) -> Option<String> {
             None
         }
         "js" | "mjs" | "cjs" => {
-            if let Ok(output) = Command::new("node")
-                .arg("--check")
-                .arg(file_path)
-                .output()
-            {
+            let mut cmd = Command::new("node");
+            cmd.arg("--check").arg(file_path);
+            #[cfg(target_os = "windows")]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+
+            if let Ok(output) = cmd.output() {
                 if !output.status.success() {
                     let err = String::from_utf8_lossy(&output.stderr).to_string();
                     return Some(format!("JavaScript 문법 오류:\n{}", err));
@@ -457,9 +452,12 @@ if bpy.context.screen:
         let verify_path = base_dir.join("_build_and_export.py");
         let _ = fs::write(&verify_path, &verify_and_export_script);
 
-        let output = Command::new(&blender_exe)
-            .args(["--background", "--python"])
-            .arg(&verify_path)
+        let mut b_cmd = Command::new(&blender_exe);
+        b_cmd.args(["--background", "--python"]).arg(&verify_path);
+        #[cfg(target_os = "windows")]
+        b_cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let output = b_cmd
             .output()
             .map_err(|e| format!("Blender 백그라운드 프로세스 실행 실패: {}", e))?;
 
@@ -618,244 +616,95 @@ fn detect_extension(fence_lang: &str, raw_response: &str, code: &str) -> &'stati
     }
 }
 
-#[tauri::command]
-async fn focus_single_agent_webview(
-    app: tauri::AppHandle,
-    target_agent: Option<String>,
-) -> Result<String, String> {
-    let targets = [
-        ("claude", "webview-claude", "https://claude.ai", "TRIDUO · Claude Vault"),
-        ("gemini", "webview-gemini", "https://gemini.google.com", "TRIDUO · Gemini Vault"),
-        ("chatgpt", "webview-chatgpt", "https://chatgpt.com", "TRIDUO · ChatGPT Vault"),
-    ];
+fn run_single_cli_invocation(agent: &str, full_prompt: &str) -> Result<String, String> {
+    let cli = BrowserCli::for_agent(agent)?;
+    let label = cli.label;
+    let mut cmd = cli.command()?;
+    cmd.args(cli.prompt_args);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
 
-    for (key, label, url, win_title) in targets {
-        let is_selected = target_agent.as_deref() == Some(key);
-
-        if let Some(existing) = app.get_webview_window(label) {
-            if is_selected {
-                let _ = existing.center();
-                let _ = existing.show();
-                let _ = existing.set_focus();
-            } else {
-                let _ = existing.hide();
-            }
-        } else if is_selected {
-            let app_clone = app.clone();
-            let app_esc_clone = app.clone();
-            let app_auth_clone = app.clone();
-            let agent_key = key.to_string();
-            let chunk_buffer: Arc<Mutex<HashMap<usize, String>>> = Arc::new(Mutex::new(HashMap::new()));
-            let isolated_dir = get_isolated_profile_dir(&agent_key);
-
-            let win = WebviewWindowBuilder::new(&app, label, WebviewUrl::External(url.parse().unwrap()))
-                .title(win_title)
-                .inner_size(520.0, 720.0)
-                .resizable(true)
-                .center()
-                .data_directory(isolated_dir)
-                .initialization_script(
-                    r#"
-                    window.addEventListener('keydown', function(e) {
-                        if (e.key === 'Escape') {
-                            document.title = '__JCLOSE_MODAL__:' + Date.now();
-                        }
-                    }, true);
-                    "#,
-                )
-                .on_document_title_changed(move |_wv, title| {
-                    if title.starts_with("__JCLOSE_MODAL__:") {
-                        let _ = app_esc_clone.emit("close-auth-modal", ());
-                        return;
-                    }
-
-                    if let Some(rest) = title.strip_prefix("__JAUTH__:") {
-                        let _ = app_auth_clone.emit("agent-auth-status", rest.to_string());
-                        return;
-                    }
-
-                    if let Some(rest) = title.strip_prefix("__JCHUNK__:") {
-                        let parts: Vec<&str> = rest.splitn(3, ':').collect();
-                        if parts.len() == 3 {
-                            if let (Ok(idx), Ok(total)) = (parts[0].parse::<usize>(), parts[1].parse::<usize>()) {
-                                let mut map = chunk_buffer.lock().unwrap();
-                                if idx == 0 {
-                                    map.clear();
-                                }
-                                map.insert(idx, parts[2].to_string());
-
-                                if map.len() == total {
-                                    let mut full_b64 = String::new();
-                                    for i in 0..total {
-                                        if let Some(part) = map.get(&i) {
-                                            full_b64.push_str(part);
-                                        }
-                                    }
-                                    map.clear();
-
-                                    if let Ok(bytes) = general_purpose::STANDARD.decode(&full_b64) {
-                                        if let Ok(decoded) = String::from_utf8(bytes) {
-                                            let _ = app_clone.emit(
-                                                "agent-output-updated",
-                                                AgentOutputPayload {
-                                                    agent: agent_key.clone(),
-                                                    content: decoded,
-                                                },
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                })
-                .build()
-                .map_err(|e| format!("{} 창 생성 실패: {}", label, e))?;
-
-            let app_close_event = app.clone();
-            let win_clone = win.clone();
-            win.on_window_event(move |event| {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let _ = win_clone.hide();
-                    let _ = app_close_event.emit("close-auth-modal", ());
-                }
-            });
-
-            let _ = win.show();
-            let _ = win.set_focus();
-        }
+    let mut child = cmd.spawn().map_err(|err| format!("{label} CLI 실행 오류: {err}"))?;
+    let mut stdin = child.stdin.take().ok_or_else(|| format!("{label} CLI 입력을 열 수 없습니다."))?;
+    let (output, write_result) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(full_prompt.as_bytes()));
+        (child.wait_with_output(), writer.join())
+    });
+    let output = output.map_err(|err| format!("{label} CLI 출력 읽기 실패: {err}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let detail = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() };
+        return Err(format!("{label} CLI 오류 ({}): {detail}", output.status));
     }
 
-    Ok(match target_agent {
-        Some(ag) => format!("{} 보안 인증 창 열림 · 로그인 후 창 닫기(X) 또는 ESC", ag.to_uppercase()),
-        None => "Ready · Local Vault Active".to_string(),
-    })
+    write_result.map_err(|_| format!("{label} CLI 입력 작업이 중단되었습니다."))?
+        .map_err(|err| format!("{label} CLI 프롬프트 전달 실패: {err}"))?;
+    let response = stdout.trim();
+
+    if response.is_empty() {
+        Err(format!("{label} CLI에서 빈 응답이 반환되었습니다."))
+    } else {
+        Ok(response.to_string())
+    }
 }
 
 #[tauri::command]
-async fn execute_custom_step(
+async fn execute_cli_step(
     app: tauri::AppHandle,
     agent: String,
     role_instruction: String,
     mission: String,
     previous_output: Option<String>,
 ) -> Result<String, String> {
-    let label = format!("webview-{}", agent);
-
     let full_prompt = match previous_output {
         Some(prev) if !prev.trim().is_empty() => format!(
-            "[지시 역할]\n{}\n\n[전체 프로젝트 목표]\n{}\n\n[이전 단계 AI의 산출물]\n{}",
+            "[Role Instruction]\n{}\n\n[Project Mission]\n{}\n\n[Previous Agent Output]\n{}",
             role_instruction, mission, prev
         ),
         _ => format!(
-            "[지시 역할]\n{}\n\n[전체 프로젝트 목표]\n{}",
+            "[Role Instruction]\n{}\n\n[Project Mission]\n{}",
             role_instruction, mission
         ),
     };
 
-    let escaped = serde_json::to_string(&full_prompt).unwrap_or_else(|_| "\"\"".to_string());
-    let script = format!(
-        r#"
-        (function() {{
-            const text = {escaped};
-            const el = document.querySelector('div[contenteditable="true"], textarea');
-            if (!el) return;
-            el.focus();
-            if (el.tagName === 'TEXTAREA') {{
-                el.value = text;
-                el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-            }} else {{
-                document.execCommand('insertText', false, text);
-            }}
-            setTimeout(() => {{
-                const btn = document.querySelector('button[aria-label*="Send"], button[data-testid="send-button"], button[aria-label*="보내기"]');
-                if (btn && !btn.disabled) {{
-                    btn.click();
-                }} else {{
-                    el.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }}));
-                }}
-            }}, 200);
-        }})();
-        "#
+    let agent_clone = agent.clone();
+    let worker_app = app.clone();
+    let result_text = tokio::task::spawn_blocking(move || {
+        if agent_clone == "gemini" {
+            let data_dir = worker_app.path().app_local_data_dir().map_err(|err| err.to_string())?;
+            let result = worker_app.state::<GoogleConnection>().prompt(&data_dir, &full_prompt);
+            let flag = if result.is_ok() { "gemini:1" } else { "gemini:0" };
+            let _ = worker_app.emit("agent-auth-status", flag);
+            return result;
+        }
+        run_single_cli_invocation(&agent_clone, &full_prompt)
+    })
+    .await
+    .map_err(|e| format!("스레드 오류: {}", e))??;
+
+    let _ = app.emit(
+        "agent-output-updated",
+        AgentOutputPayload {
+            agent,
+            content: result_text.clone(),
+        },
     );
 
-    if let Some(wv) = app.get_webview_window(&label) {
-        let _ = wv.eval(&script);
-        Ok(format!("{} 에이전트에게 작업 전송 완료", agent.to_uppercase()))
-    } else {
-        Err(format!("{} 창을 찾을 수 없습니다.", agent))
-    }
-}
-
-#[tauri::command]
-async fn sync_ai_outputs(app: tauri::AppHandle, target_agent: Option<String>) -> Result<String, String> {
-    let labels: Vec<String> = match target_agent {
-        Some(agent) => vec![format!("webview-{}", agent)],
-        None => vec![
-            "webview-gemini".to_string(),
-            "webview-chatgpt".to_string(),
-            "webview-claude".to_string(),
-        ],
-    };
-
-    for label in labels {
-        if let Some(wv) = app.get_webview_window(&label) {
-            let script = r#"
-                (function() {
-                    const candidates = document.querySelectorAll('model-response, [data-message-author-role="assistant"], .font-claude-message, .markdown, main article');
-                    if (candidates.length === 0) return;
-
-                    const origTitle = document.title;
-                    const lastNode = candidates[candidates.length - 1].cloneNode(true);
-                    lastNode.querySelectorAll('pre').forEach(pre => {
-                        const codeEl = pre.querySelector('code');
-                        const langClass = codeEl ? (codeEl.className.match(/language-(\w+)/)?.[1] || "") : "";
-                        const rawCode = codeEl ? codeEl.textContent : pre.textContent;
-                        pre.textContent = "\n```" + langClass + "\n" + rawCode.trim() + "\n```\n";
-                    });
-
-                    const extracted = (lastNode.textContent || "").trim();
-                    if (!extracted) return;
-
-                    const utf8Bytes = new TextEncoder().encode(extracted);
-                    let binStr = "";
-                    for (let i = 0; i < utf8Bytes.length; i++) {
-                        binStr += String.fromCharCode(utf8Bytes[i]);
-                    }
-                    const fullB64 = btoa(binStr);
-
-                    const chunkSize = 1500;
-                    const total = Math.ceil(fullB64.length / chunkSize);
-                    for (let i = 0; i < total; i++) {
-                        const slice = fullB64.slice(i * chunkSize, (i + 1) * chunkSize);
-                        setTimeout(() => {
-                            document.title = `__JCHUNK__:${i}:${total}:${slice}`;
-                            if (i === total - 1) {
-                                setTimeout(() => { document.title = origTitle; }, 60);
-                            }
-                        }, i * 80);
-                    }
-                })();
-            "#;
-            let _ = wv.eval(script);
-        }
-    }
-
-    Ok("응답 수거 완료".to_string())
+    Ok(result_text)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .manage(GoogleConnection::default())
         .invoke_handler(tauri::generate_handler![
             launch_local_tool,
             auto_deploy_outputs,
-            focus_single_agent_webview,
-            execute_custom_step,
-            sync_ai_outputs,
-            clear_agent_sessions,
+            setup_cli_agent,
+            execute_cli_step,
             check_auth_status,
             window_control,
             open_folder_in_explorer

@@ -45,13 +45,13 @@ const ALL_AGENTS: AgentType[] = ["gemini", "chatgpt", "claude"];
 
 function App() {
   const [mission, setMission] = useState("");
-  const [authModalAgent, setAuthModalAgent] = useState<AgentType | null>(null);
-  const [authConnected, setAuthConnected] = useState<Record<AgentType, boolean>>({
+  const [cliReady, setCliReady] = useState<Record<AgentType, boolean>>({
     gemini: false,
     chatgpt: false,
     claude: false,
   });
-  const [status, setStatus] = useState("Ready · Local Vault Active");
+  const [status, setStatus] = useState("Ready · Official CLI Bridge");
+  const [connectingAgent, setConnectingAgent] = useState<AgentType | null>(null);
   const [stepStage, setStepStage] = useState<"idle" | "planning" | "coding" | "deploying" | "done" | "error">("idle");
 
   const [commander, setCommander] = useState<AgentType>("gemini");
@@ -72,11 +72,6 @@ function App() {
   const [copiedAgent, setCopiedAgent] = useState<string | null>(null);
 
   const runIdRef = useRef(0);
-  const latestOutputsRef = useRef<Record<AgentType, string>>({
-    gemini: "",
-    chatgpt: "",
-    claude: "",
-  });
   const phaseRef = useRef<"idle" | "planning" | "coding">("idle");
   const stopRef = useRef(false);
 
@@ -96,7 +91,7 @@ function App() {
     }));
   }
 
-  async function refreshAuthStatus() {
+  async function refreshCliStatus() {
     try {
       await invoke("check_auth_status");
     } catch {
@@ -104,18 +99,17 @@ function App() {
     }
   }
 
-  async function openAuthWindow(target: AgentType | null) {
+  async function handleSetupCli(agent: AgentType) {
+    if (isRunning || connectingAgent) return;
+    setConnectingAgent(agent);
+    setStatus(`${AGENT_LABELS[agent]} 계정 연결 준비 중 · 첫 연결은 다운로드에 시간이 걸릴 수 있습니다.`);
     try {
-      const res = await invoke<string>("focus_single_agent_webview", {
-        targetAgent: target,
-      });
-      setAuthModalAgent(target);
+      const res = await invoke<string>("setup_cli_agent", { agent });
       setStatus(res);
-      if (!target) {
-        setTimeout(refreshAuthStatus, 400);
-      }
     } catch (err) {
-      setStatus(`인증 창 오류: ${err}`);
+      setStatus(`계정 연결 실패 · ${err}`);
+    } finally {
+      setConnectingAgent(null);
     }
   }
 
@@ -128,56 +122,24 @@ function App() {
     }
   }
 
-  async function handleClearSessions() {
-    if (!window.confirm("저장된 Gemini, ChatGPT, Claude 로그인 세션과 쿠키를 모두 삭제할까요?")) return;
-    try {
-      const res = await invoke<string>("clear_agent_sessions");
-      setAuthConnected({ gemini: false, chatgpt: false, claude: false });
-      setStatus(res);
-    } catch (err) {
-      setStatus(`세션 초기화 오류: ${err}`);
-    }
-  }
-
   useEffect(() => {
-    openAuthWindow(null);
-    const initialCheck = setTimeout(refreshAuthStatus, 2500);
-    const periodicCheck = setInterval(refreshAuthStatus, 8000);
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setAuthModalAgent((current) => {
-          if (current) {
-            openAuthWindow(null);
-          }
-          return null;
-        });
-      }
-    };
-
-    window.addEventListener("keydown", handleKeyDown);
-
-    const unlistenClose = listen("close-auth-modal", () => {
-      setAuthModalAgent(null);
-      setStatus("Ready · Local Vault Active");
-      setTimeout(refreshAuthStatus, 400);
-    });
-
     const unlistenAuth = listen<string>("agent-auth-status", (event) => {
       const [ag, flag] = event.payload.split(":");
       if (ag === "gemini" || ag === "chatgpt" || ag === "claude") {
-        setAuthConnected((prev) => ({
+        setCliReady((prev) => ({
           ...prev,
           [ag]: flag === "1",
         }));
       }
     });
+    void unlistenAuth.then(refreshCliStatus);
+    const unlistenSetup = listen<string>("agent-setup-status", (event) => {
+      setStatus(event.payload);
+    });
 
     const unlistenOutput = listen<AgentOutputPayload>("agent-output-updated", (event) => {
       const { agent, content } = event.payload;
       if (!content || !content.trim()) return;
-
-      latestOutputsRef.current[agent] = content;
 
       if (phaseRef.current === "planning" && agent === commander) {
         setCommanderPlanLog(content);
@@ -192,55 +154,11 @@ function App() {
     });
 
     return () => {
-      clearTimeout(initialCheck);
-      clearInterval(periodicCheck);
-      window.removeEventListener("keydown", handleKeyDown);
-      unlistenClose.then((fn) => fn());
       unlistenAuth.then((fn) => fn());
+      unlistenSetup.then((fn) => fn());
       unlistenOutput.then((fn) => fn());
     };
   }, [commander]);
-
-  function handleToggleSingleAuth(agent: AgentType) {
-    if (isRunning) return;
-    if (authModalAgent === agent) {
-      openAuthWindow(null);
-    } else {
-      openAuthWindow(agent);
-    }
-  }
-
-  async function waitForAgentCompletion(
-    agent: AgentType,
-    baselineText: string,
-    activeRunId: number
-  ): Promise<string> {
-    let lastSnapshot = baselineText;
-    let stableCount = 0;
-
-    for (let attempt = 0; attempt < 45; attempt++) {
-      if (stopRef.current || runIdRef.current !== activeRunId) {
-        throw new Error("작업이 사용자에 의해 중단되었습니다.");
-      }
-      await new Promise((r) => setTimeout(r, 2000));
-
-      await invoke("sync_ai_outputs", { targetAgent: agent });
-      await new Promise((r) => setTimeout(r, 400));
-
-      const currentText = latestOutputsRef.current[agent] || "";
-      if (currentText && currentText !== baselineText) {
-        if (currentText === lastSnapshot) {
-          stableCount += 1;
-          if (stableCount >= 2) return currentText;
-        } else {
-          stableCount = 0;
-          lastSnapshot = currentText;
-        }
-      }
-    }
-
-    throw new Error(`${AGENT_LABELS[agent]} 응답 시간 초과 (90초). 로그인 상태나 네트워크를 확인하세요.`);
-  }
 
   function analyzeCommanderResponse(
     rawText: string,
@@ -329,26 +247,21 @@ function App() {
           )
         );
 
-        await invoke("sync_ai_outputs", { targetAgent });
-        await new Promise((r) => setTimeout(r, 300));
-        const baseline = latestOutputsRef.current[targetAgent] || "";
-
-        await invoke("execute_custom_step", {
+        const fixedCode = await invoke<string>("execute_cli_step", {
           agent: targetAgent,
           roleInstruction: `방금 작성한 코드를 로컬 검증 환경에서 실행한 결과 아래 오류가 발생했다. 원인을 분석해 오류가 완전히 해결된 전체 코드 블록(\`\`\`)만 다시 출력하라. 설명은 생략한다.`,
           mission: `[발생한 에러 로그]\n${deployRes.error_log}`,
           previousOutput: targetTask.output,
         });
 
-        const fixedCode = await waitForAgentCompletion(targetAgent, baseline, activeRunId);
+        if (stopRef.current || runIdRef.current !== activeRunId) return;
+
         const updatedTasks = tasks.map((t) =>
           t.agent === targetAgent ? { ...t, output: fixedCode } : t
         );
         setWorkerTasks(updatedTasks);
 
-        if (!stopRef.current && runIdRef.current === activeRunId) {
-          await runAutoDeploy(currentMission, updatedTasks, activeRunId, retryCount + 1);
-        }
+        await runAutoDeploy(currentMission, updatedTasks, activeRunId, retryCount + 1);
         return;
       }
     }
@@ -365,13 +278,10 @@ function App() {
   }
 
   async function handleStartCommand() {
+    if (connectingAgent) return;
     if (!mission.trim()) {
       setStatus("목표를 입력하세요.");
       return;
-    }
-
-    if (authModalAgent) {
-      await openAuthWindow(null);
     }
 
     const otherWorkers = ALL_AGENTS.filter(
@@ -393,17 +303,13 @@ function App() {
     phaseRef.current = "planning";
     setStepStage("planning");
 
-    setCommanderPlanLog(`[${AGENT_LABELS[commander]}] 작업 분석 및 실행 전략 수립 중...`);
+    setCommanderPlanLog(`[${AGENT_LABELS[commander]}] 공식 CLI 호출 및 아키텍처 설계 중...`);
     setWorkerTasks([]);
     setDeployArtifacts([]);
     setOutputDir("");
     setDeployErrorLog(null);
 
     try {
-      await invoke("sync_ai_outputs", { targetAgent: commander });
-      await new Promise((r) => setTimeout(r, 300));
-      const cmdBaseline = latestOutputsRef.current[commander] || "";
-
       const workerNames = otherWorkers.map((w) => `"${w}"`).join(", ");
       const participantNames = participants.map((p) => `"${p}"`).join(", ");
       const fileRule = `모든 코드 블록의 첫 줄에는 반드시 저장할 상대 파일 경로 주석을 적어라 (예: // file: src/main.ts 또는 -- file: ServerScriptService/Main.lua 또는 # file: scripts/model.py).`;
@@ -431,15 +337,14 @@ function App() {
 }
 \`\`\``;
 
-      setStatus(`1단계: ${AGENT_LABELS[commander]}가 작업 규모 판단 및 설계 중...`);
-      await invoke("execute_custom_step", {
+      setStatus(`1단계: ${AGENT_LABELS[commander]} CLI가 작업 규모 판단 및 설계 중...`);
+      const firstResult = await invoke<string>("execute_cli_step", {
         agent: commander,
         roleInstruction: commanderInstruction,
         mission,
         previousOutput: null,
       });
 
-      const firstResult = await waitForAgentCompletion(commander, cmdBaseline, currentRunId);
       setCommanderPlanLog(firstResult);
       if (stopRef.current || runIdRef.current !== currentRunId) return;
 
@@ -462,26 +367,21 @@ function App() {
         const task = completedTasks[i];
 
         setStatus(
-          `2단계 (${i + 1}/${completedTasks.length}): ${AGENT_LABELS[task.agent]}가 [${task.assignedRole}] 구현 중...`
+          `2단계 (${i + 1}/${completedTasks.length}): ${AGENT_LABELS[task.agent]} CLI가 [${task.assignedRole}] 구현 중...`
         );
         setWorkerTasks((prev) =>
           prev.map((t) =>
-            t.agent === task.agent ? { ...t, output: `[${AGENT_LABELS[task.agent]} 코드 생성 중...]` } : t
+            t.agent === task.agent ? { ...t, output: `[${AGENT_LABELS[task.agent]} CLI 실행 중...]` } : t
           )
         );
 
-        await invoke("sync_ai_outputs", { targetAgent: task.agent });
-        await new Promise((r) => setTimeout(r, 300));
-        const workerBaseline = latestOutputsRef.current[task.agent] || "";
-
-        await invoke("execute_custom_step", {
+        const finalCode = await invoke<string>("execute_cli_step", {
           agent: task.agent,
           roleInstruction: `부여받은 담당 역할: ${task.assignedRole}\n설명은 생략하고 즉시 실행 가능한 완성된 코드 블록(\`\`\`)만 작성해라.\n${fileRule}`,
           mission: task.prompt,
           previousOutput: null,
         });
 
-        const finalCode = await waitForAgentCompletion(task.agent, workerBaseline, currentRunId);
         completedTasks[i] = { ...task, output: finalCode };
       }
 
@@ -489,9 +389,10 @@ function App() {
         await runAutoDeploy(mission, completedTasks, currentRunId);
       }
     } catch (err: any) {
-      setStatus(`실패: ${err?.message || err}`);
+      const msg = typeof err === "string" ? err : err?.message || String(err);
+      setStatus(`실패: ${msg}`);
       setStepStage("error");
-      setDeployErrorLog(String(err?.message || err));
+      setDeployErrorLog(msg);
     } finally {
       phaseRef.current = "idle";
       setIsRunning(false);
@@ -519,19 +420,14 @@ function App() {
     );
 
     try {
-      await invoke("sync_ai_outputs", { targetAgent });
-      await new Promise((r) => setTimeout(r, 300));
-      const baseline = latestOutputsRef.current[targetAgent] || "";
-
-      setStatus(`${AGENT_LABELS[targetAgent]} 수정 피드백 반영 중...`);
-      await invoke("execute_custom_step", {
+      setStatus(`${AGENT_LABELS[targetAgent]} CLI 수정 피드백 반영 중...`);
+      const updatedCode = await invoke<string>("execute_cli_step", {
         agent: targetAgent,
         roleInstruction: `사용자의 수정 피드백을 반영하여 기존 코드를 개선해라. 설명 없이 전체 완성된 코드 블록(\`\`\`)만 출력해라.`,
         mission: `[수정 요청]\n${feedbackText}`,
         previousOutput: task.output,
       });
 
-      const updatedCode = await waitForAgentCompletion(targetAgent, baseline, currentRunId);
       const updatedTasks = workerTasks.map((t) =>
         t.agent === targetAgent ? { ...t, output: updatedCode, feedbackInput: "" } : t
       );
@@ -541,9 +437,10 @@ function App() {
         await runAutoDeploy(mission, updatedTasks, currentRunId);
       }
     } catch (err: any) {
-      setStatus(`수정 실패: ${err?.message || err}`);
+      const msg = typeof err === "string" ? err : err?.message || String(err);
+      setStatus(`수정 실패: ${msg}`);
       setStepStage("error");
-      setDeployErrorLog(String(err?.message || err));
+      setDeployErrorLog(msg);
     } finally {
       phaseRef.current = "idle";
       setIsRunning(false);
@@ -599,45 +496,28 @@ function App() {
           <span style={{ color: "rgba(255,255,255,0.08)" }}>|</span>
 
           {ALL_AGENTS.map((agent) => {
-            const isOpen = authModalAgent === agent;
-            const connected = authConnected[agent];
+            const connected = cliReady[agent];
             return (
               <button
                 key={agent}
-                className={`btn ${isOpen ? "btn-primary" : ""}`}
-                disabled={isRunning}
-                onClick={() => handleToggleSingleAuth(agent)}
-                title={
-                  isRunning
-                    ? "실행 중 잠금"
-                    : connected
-                    ? `${AGENT_LABELS[agent]} 연결됨`
-                    : `${AGENT_LABELS[agent]} 로그인 필요`
-                }
+                className="btn"
+                disabled={isRunning || connectingAgent !== null}
+                onClick={() => handleSetupCli(agent)}
+                title={connected ? `${AGENT_LABELS[agent]} 연결됨` : `${AGENT_LABELS[agent]} 계정 연결`}
               >
                 <span
                   style={{
                     width: "6px",
                     height: "6px",
                     borderRadius: "50%",
-                    backgroundColor: isOpen ? "#3b82f6" : connected ? "#10b981" : "#52525b",
-                    boxShadow: connected && !isOpen ? "0 0 6px rgba(16, 185, 129, 0.7)" : "none",
+                    backgroundColor: connected ? "#10b981" : "#f59e0b",
+                    boxShadow: connected ? "0 0 6px rgba(16, 185, 129, 0.7)" : "none",
                   }}
                 />
-                {isOpen ? `${AGENT_LABELS[agent]} 닫기` : AGENT_LABELS[agent]}
+                {agent === connectingAgent ? `${AGENT_LABELS[agent]} 연결 중…` : AGENT_LABELS[agent]}
               </button>
             );
           })}
-
-          <button
-            className="btn"
-            disabled={isRunning}
-            onClick={handleClearSessions}
-            title="로컬 보안 세션 파기"
-            style={{ color: "#71717a" }}
-          >
-            Reset
-          </button>
 
           <div className="win-controls">
             <button
@@ -751,7 +631,7 @@ function App() {
           }}
         />
         {!isRunning ? (
-          <button className="btn btn-primary mission-submit" onClick={handleStartCommand}>
+              <button className="btn btn-primary mission-submit" onClick={handleStartCommand} disabled={connectingAgent !== null}>
             Run
           </button>
         ) : (
@@ -846,7 +726,7 @@ function App() {
           {workerTasks.length === 0 ? (
             <div className="empty-state">
               <strong style={{ color: "#a1a1aa", fontSize: "13px" }}>Ready to Orchestrate</strong>
-              <span>Run 한 번으로 Roblox용 .glb 에셋 추출, 문법 검증, 로컬 저장 위치 증명이 이곳에 표시됩니다.</span>
+              <span>상단 GEMINI · CHATGPT · CLAUDE 버튼에서 계정을 연결한 뒤 Run을 누르세요.</span>
             </div>
           ) : (
             workerTasks.map((task) => {
