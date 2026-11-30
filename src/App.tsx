@@ -4,13 +4,10 @@ import { listen } from "@tauri-apps/api/event";
 import "./App.css";
 
 type AgentType = "gemini" | "chatgpt" | "claude";
-
-interface AgentOutputPayload {
-  agent: AgentType;
-  content: string;
-}
+type Stage = "idle" | "planning" | "coding" | "deploying" | "done" | "error";
 
 interface WorkerTask {
+  id: number;
   agent: AgentType;
   assignedRole: string;
   prompt: string;
@@ -23,16 +20,35 @@ interface GeneratedArtifact {
   rel_path: string;
   size_bytes: number;
   verified: boolean;
-  kind: "glb" | "blend" | "code";
+  kind: "glb" | "fbx" | "blend" | "metadata" | "code";
+}
+
+interface AssetMeta {
+  triangle_count: number;
+  decimated: boolean;
+  dimensions_meters: [number, number, number];
+  mesh_count: number;
 }
 
 interface DeployResult {
   success: boolean;
   message: string;
-  failed_agent?: string | null;
-  error_log?: string | null;
+  failed_agent: AgentType | null;
+  failed_output_index: number | null;
+  failed_file: string | null;
+  error_log: string | null;
   output_dir: string;
   artifacts: GeneratedArtifact[];
+  asset_meta: AssetMeta | null;
+}
+
+interface RunContext {
+  mission: string;
+  workspaceDir: string | null;
+}
+
+interface Operation {
+  stopped: boolean;
 }
 
 const AGENT_LABELS: Record<AgentType, string> = {
@@ -42,72 +58,120 @@ const AGENT_LABELS: Record<AgentType, string> = {
 };
 
 const ALL_AGENTS: AgentType[] = ["gemini", "chatgpt", "claude"];
+const MAX_RETRIES = 2;
+const FILE_RULE = [
+  "Return complete file contents in Markdown code blocks.",
+  "Start every block with a workspace-relative path header, such as // file: src/main.ts or # file: scripts/model.py.",
+  "Use full file replacements and let Triduo write and verify the files.",
+].join(" ");
+const REVIEW_RULE =
+  "Inspect all worker outputs for cross-file import mismatches, missing types, or runtime bugs. " +
+  "If everything is consistent, reply ONLY with APPROVED. " +
+  "If fixes are needed, output ONLY the corrected complete file code blocks with # file: / // file: headers.";
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function isAgent(value: unknown): value is AgentType {
+  return typeof value === "string" && ALL_AGENTS.some((agent) => agent === value);
+}
+
+function delegatedTasks(plan: string, participants: AgentType[], mission: string): WorkerTask[] {
+  const json = plan.match(/```json\s*\n([\s\S]*?)```/i)?.[1] ?? plan.trim();
+  try {
+    const parsed: { mode?: unknown; tasks?: unknown } = JSON.parse(json);
+    if (parsed?.mode !== "delegate" || !Array.isArray(parsed.tasks)) return [];
+    return parsed.tasks.flatMap((task: unknown, id: number): WorkerTask[] => {
+      if (!task || typeof task !== "object") return [];
+      const fields = task as { agent?: unknown; role?: unknown; prompt?: unknown };
+      const candidate = typeof fields.agent === "string" ? fields.agent.toLowerCase() : "";
+      const agent = isAgent(candidate) && participants.includes(candidate) ? candidate : participants[0];
+      return [{
+        id,
+        agent,
+        assignedRole: typeof fields.role === "string" && fields.role.trim() ? fields.role : "Implementation",
+        prompt: typeof fields.prompt === "string" && fields.prompt.trim() ? fields.prompt : mission,
+        output: "",
+        feedbackInput: "",
+      }];
+    });
+  } catch {
+    return [];
+  }
+}
+
+function payloadOf(tasks: WorkerTask[]): [AgentType, string][] {
+  return tasks.map(({ agent, output }) => [agent, output]);
+}
+
+function requestAgent(
+  agent: AgentType,
+  roleInstruction: string,
+  mission: string,
+  workspaceDir: string | null,
+  previousOutput: string | null = null,
+): Promise<string> {
+  return invoke<string>("execute_cli_step", {
+    agent, roleInstruction, mission, workspaceDir, previousOutput,
+  });
+}
+
+async function mergeCorrections(tasks: WorkerTask[], corrections: string, fallbackIndex: number): Promise<WorkerTask[]> {
+  const merged = await invoke<[AgentType, string][]>("merge_output_files", {
+    outputs: payloadOf(tasks), corrections, fallbackIndex,
+  });
+  return tasks.map((task, index) => ({ ...task, output: merged[index][1] }));
+}
 
 function App() {
   const [mission, setMission] = useState("");
+  const [workspacePath, setWorkspacePath] = useState("");
+  const [pickingWorkspace, setPickingWorkspace] = useState(false);
   const [cliReady, setCliReady] = useState<Record<AgentType, boolean>>({
-    gemini: false,
-    chatgpt: false,
-    claude: false,
+    gemini: false, chatgpt: false, claude: false,
   });
-  const [status, setStatus] = useState("Ready · Official CLI Bridge");
+  const [status, setStatus] = useState("Ready");
   const [connectingAgent, setConnectingAgent] = useState<AgentType | null>(null);
-  const [stepStage, setStepStage] = useState<"idle" | "planning" | "coding" | "deploying" | "done" | "error">("idle");
-
+  const [stepStage, setStepStage] = useState<Stage>("idle");
   const [commander, setCommander] = useState<AgentType>("gemini");
   const [commanderSelfWork, setCommanderSelfWork] = useState(true);
+  const [crossReview, setCrossReview] = useState(true);
   const [enabledWorkers, setEnabledWorkers] = useState<Record<AgentType, boolean>>({
-    gemini: false,
-    chatgpt: true,
-    claude: false,
+    gemini: false, chatgpt: true, claude: false,
   });
-
-  const [commanderPlanLog, setCommanderPlanLog] = useState("목표를 입력하면 총괄 AI의 아키텍처 설계 및 분배 로그가 표시됩니다.");
+  const [commanderPlanLog, setCommanderPlanLog] = useState("Enter a goal to see the plan and assigned tasks.");
   const [workerTasks, setWorkerTasks] = useState<WorkerTask[]>([]);
   const [deployArtifacts, setDeployArtifacts] = useState<GeneratedArtifact[]>([]);
-  const [outputDir, setOutputDir] = useState<string>("");
+  const [assetMeta, setAssetMeta] = useState<AssetMeta | null>(null);
+  const [outputDir, setOutputDir] = useState("");
   const [deployErrorLog, setDeployErrorLog] = useState<string | null>(null);
-
   const [isRunning, setIsRunning] = useState(false);
-  const [copiedAgent, setCopiedAgent] = useState<string | null>(null);
+  const [copiedAgent, setCopiedAgent] = useState<number | null>(null);
 
-  const runIdRef = useRef(0);
-  const phaseRef = useRef<"idle" | "planning" | "coding">("idle");
-  const stopRef = useRef(false);
+  const activeOperation = useRef<Operation | null>(null);
+  const lastContext = useRef<RunContext | null>(null);
+  const otherWorkers = ALL_AGENTS.filter((agent) => agent !== commander && enabledWorkers[agent]);
+  const participants = commanderSelfWork ? [commander, ...otherWorkers] : otherWorkers;
+  const canCrossReview = participants.length >= 2;
 
   function handleSelectCommander(nextCommander: AgentType) {
     setCommander(nextCommander);
-    setEnabledWorkers((prev) => ({
-      ...prev,
-      [nextCommander]: false,
-    }));
+    setEnabledWorkers((previous) => ({ ...previous, [nextCommander]: false }));
   }
 
   function toggleWorker(agent: AgentType) {
-    if (agent === commander) return;
-    setEnabledWorkers((prev) => ({
-      ...prev,
-      [agent]: !prev[agent],
-    }));
-  }
-
-  async function refreshCliStatus() {
-    try {
-      await invoke("check_auth_status");
-    } catch {
-      // ignore
-    }
+    setEnabledWorkers((previous) => ({ ...previous, [agent]: !previous[agent] }));
   }
 
   async function handleSetupCli(agent: AgentType) {
-    if (isRunning || connectingAgent) return;
+    if (activeOperation.current || connectingAgent) return;
     setConnectingAgent(agent);
-    setStatus(`${AGENT_LABELS[agent]} 계정 연결 준비 중 · 첫 연결은 다운로드에 시간이 걸릴 수 있습니다.`);
+    setStatus(`Connecting ${AGENT_LABELS[agent]}… Initial setup may download a component.`);
     try {
-      const res = await invoke<string>("setup_cli_agent", { agent });
-      setStatus(res);
-    } catch (err) {
-      setStatus(`계정 연결 실패 · ${err}`);
+      setStatus(await invoke<string>("setup_cli_agent", { agent }));
+    } catch (error) {
+      setStatus(`Account connection failed · ${errorMessage(error)}`);
     } finally {
       setConnectingAgent(null);
     }
@@ -115,351 +179,255 @@ function App() {
 
   async function handleLaunchTool(tool: string) {
     try {
-      const res = await invoke<string>("launch_local_tool", { tool });
-      setStatus(res);
-    } catch (err) {
-      setStatus(`툴 실행 오류: ${err}`);
+      setStatus(await invoke<string>("launch_local_tool", { tool }));
+    } catch (error) {
+      setStatus(errorMessage(error));
+    }
+  }
+
+  async function handlePickWorkspace() {
+    if (activeOperation.current || pickingWorkspace) return;
+    setPickingWorkspace(true);
+    try {
+      const path = await invoke<string | null>("pick_workspace_folder", {
+        currentPath: workspacePath.trim() || null,
+      });
+      if (path) setWorkspacePath(path);
+    } catch (error) {
+      setStatus(errorMessage(error));
+    } finally {
+      setPickingWorkspace(false);
+    }
+  }
+
+  async function handleOpenOutput() {
+    try {
+      await invoke("open_folder_in_explorer", { folderPath: outputDir });
+    } catch (error) {
+      setStatus(errorMessage(error));
     }
   }
 
   useEffect(() => {
-    const unlistenAuth = listen<string>("agent-auth-status", (event) => {
-      const [ag, flag] = event.payload.split(":");
-      if (ag === "gemini" || ag === "chatgpt" || ag === "claude") {
-        setCliReady((prev) => ({
-          ...prev,
-          [ag]: flag === "1",
-        }));
-      }
+    const authListener = listen<string>("agent-auth-status", ({ payload }) => {
+      const [agent, ready] = payload.split(":");
+      if (isAgent(agent)) setCliReady((previous) => ({ ...previous, [agent]: ready === "1" }));
     });
-    void unlistenAuth.then(refreshCliStatus);
-    const unlistenSetup = listen<string>("agent-setup-status", (event) => {
-      setStatus(event.payload);
-    });
-
-    const unlistenOutput = listen<AgentOutputPayload>("agent-output-updated", (event) => {
-      const { agent, content } = event.payload;
-      if (!content || !content.trim()) return;
-
-      if (phaseRef.current === "planning" && agent === commander) {
-        setCommanderPlanLog(content);
-        return;
-      }
-
-      if (phaseRef.current === "coding") {
-        setWorkerTasks((prev) =>
-          prev.map((task) => (task.agent === agent ? { ...task, output: content } : task))
-        );
-      }
-    });
-
+    void authListener.then(() => invoke("check_auth_status")).catch(() => {});
+    const setupListener = listen<string>("agent-setup-status", ({ payload }) => setStatus(payload));
     return () => {
-      unlistenAuth.then((fn) => fn());
-      unlistenSetup.then((fn) => fn());
-      unlistenOutput.then((fn) => fn());
+      void authListener.then((unlisten) => unlisten());
+      void setupListener.then((unlisten) => unlisten());
     };
-  }, [commander]);
+  }, []);
 
-  function analyzeCommanderResponse(
-    rawText: string,
-    participantList: AgentType[]
-  ): { isSolo: boolean; tasks: WorkerTask[] } {
-    try {
-      const jsonMatch = rawText.match(/\{[\s\S]*\}/);
-      if (jsonMatch) {
-        const parsed = JSON.parse(jsonMatch[0]);
-        if (parsed.mode === "delegate" && Array.isArray(parsed.tasks) && parsed.tasks.length > 0) {
-          const mapped = parsed.tasks.map((t: any) => {
-            const agentName = String(t.agent).toLowerCase() as AgentType;
-            return {
-              agent: participantList.includes(agentName) ? agentName : participantList[0],
-              assignedRole: t.role || "세부 모듈 구현",
-              prompt: t.prompt || mission,
-              output: "구현 대기 중...",
-              feedbackInput: "",
-            };
-          });
-          return { isSolo: false, tasks: mapped };
-        }
-      }
-    } catch {
-      // 단독 처리 판정
-    }
-
-    return {
-      isSolo: true,
-      tasks: [
-        {
-          agent: commander,
-          assignedRole: "단독 즉시 구현",
-          prompt: mission,
-          output: rawText,
-          feedbackInput: "",
-        },
-      ],
-    };
+  function startOperation(stage: Stage): Operation {
+    const operation = { stopped: false };
+    activeOperation.current = operation;
+    setIsRunning(true);
+    setStepStage(stage);
+    setDeployErrorLog(null);
+    return operation;
   }
 
-  async function runAutoDeploy(
-    currentMission: string,
-    tasks: WorkerTask[],
-    activeRunId: number,
-    retryCount = 0
-  ) {
-    if (stopRef.current || runIdRef.current !== activeRunId) return;
+  function finishOperation(operation: Operation) {
+    if (activeOperation.current !== operation) return;
+    activeOperation.current = null;
+    setIsRunning(false);
+    if (operation.stopped) {
+      setStepStage("idle");
+      setStatus("Run stopped.");
+    }
+  }
 
-    setStepStage("deploying");
-    setDeployErrorLog(null);
-    setStatus(
-      retryCount === 0
-        ? "산출물 보안 검증 · GLB 추출 및 무결성 증명 중..."
-        : `자동 복구 재검증 중 (${retryCount}/2회)...`
-    );
+  function showError(error: unknown) {
+    const message = errorMessage(error);
+    setStepStage("error");
+    setDeployErrorLog(message);
+    setStatus(message);
+  }
 
-    const payload: [string, string][] = tasks.map((t) => [t.agent, t.output]);
-    const deployRes = await invoke<DeployResult>("auto_deploy_outputs", {
-      mission: currentMission,
-      outputs: payload,
-    });
+  async function runAutoDeploy(context: RunContext, initialTasks: WorkerTask[], operation: Operation) {
+    let tasks = initialTasks;
+    for (let attempt = 0; attempt <= MAX_RETRIES && !operation.stopped; attempt += 1) {
+      setStepStage("deploying");
+      setDeployErrorLog(null);
+      setStatus(attempt === 0 ? "Writing files and verifying the workspace…" : `Verifying repair ${attempt}/${MAX_RETRIES}…`);
+      const result = await invoke<DeployResult>("auto_deploy_outputs", {
+        mission: context.mission, outputs: payloadOf(tasks), workspaceDir: context.workspaceDir,
+      });
 
-    setOutputDir(deployRes.output_dir);
-    setDeployArtifacts(deployRes.artifacts || []);
-
-    if (!deployRes.success && deployRes.failed_agent && deployRes.error_log && retryCount < 2 && !stopRef.current) {
-      const targetAgent = deployRes.failed_agent as AgentType;
-      const targetTask = tasks.find((t) => t.agent === targetAgent);
-
-      if (targetTask) {
-        setStepStage("coding");
-        phaseRef.current = "coding";
-        setStatus(
-          `[자가 복구 ${retryCount + 1}/2] ${AGENT_LABELS[targetAgent]} 오류 감지 → 자동 코드 수정 중...`
-        );
-
-        setWorkerTasks((prev) =>
-          prev.map((t) =>
-            t.agent === targetAgent
-              ? {
-                  ...t,
-                  output: `[자동 오류 복구 진행 중 (${retryCount + 1}/2)...]\n감지된 에러:\n${deployRes.error_log}`,
-                }
-              : t
-          )
-        );
-
-        const fixedCode = await invoke<string>("execute_cli_step", {
-          agent: targetAgent,
-          roleInstruction: `방금 작성한 코드를 로컬 검증 환경에서 실행한 결과 아래 오류가 발생했다. 원인을 분석해 오류가 완전히 해결된 전체 코드 블록(\`\`\`)만 다시 출력하라. 설명은 생략한다.`,
-          mission: `[발생한 에러 로그]\n${deployRes.error_log}`,
-          previousOutput: targetTask.output,
-        });
-
-        if (stopRef.current || runIdRef.current !== activeRunId) return;
-
-        const updatedTasks = tasks.map((t) =>
-          t.agent === targetAgent ? { ...t, output: fixedCode } : t
-        );
-        setWorkerTasks(updatedTasks);
-
-        await runAutoDeploy(currentMission, updatedTasks, activeRunId, retryCount + 1);
+      if (result.output_dir) {
+        context.workspaceDir = result.output_dir;
+        setOutputDir(result.output_dir);
+      }
+      if (operation.stopped) return;
+      setDeployArtifacts(result.artifacts);
+      setAssetMeta(result.asset_meta);
+      if (result.success) {
+        setStepStage("done");
+        setStatus(result.message);
         return;
       }
-    }
 
-    if (!deployRes.success) {
-      setStepStage("error");
-      setDeployErrorLog(deployRes.error_log || deployRes.message);
-      setStatus(`배포 실패: ${deployRes.message}`);
-      return;
-    }
+      const repairIndex = result.failed_output_index ?? tasks.findIndex((task) => task.agent === result.failed_agent);
+      const task = tasks[repairIndex];
+      if (!task || !result.error_log || attempt === MAX_RETRIES) {
+        showError(result.error_log || result.message);
+        setStatus(result.message);
+        return;
+      }
 
-    setStatus(deployRes.message);
-    setStepStage("done");
+      setStepStage("coding");
+      setStatus(`Repair ${attempt + 1}/${MAX_RETRIES} · ${AGENT_LABELS[task.agent]} is addressing verification errors…`);
+      const correction = await requestAgent(
+        task.agent,
+        `Fix the reported verification error. ${FILE_RULE} Return the changed files only. If a response was malformed, return its complete replacement.`,
+        [context.mission, result.failed_file ? `[Affected File]\n${result.failed_file}` : "", `[Verification Error]\n${result.error_log}`]
+          .filter(Boolean).join("\n\n"),
+        context.workspaceDir,
+        JSON.stringify(tasks.map(({ agent, assignedRole, output }) => ({ agent, assignedRole, output }))),
+      );
+      if (operation.stopped) return;
+      tasks = result.message === "Invalid generated output"
+        ? tasks.map((item, index) => index === repairIndex ? { ...item, output: correction } : item)
+        : await mergeCorrections(tasks, correction, repairIndex);
+      if (!operation.stopped) setWorkerTasks(tasks);
+    }
+  }
+
+  async function reviewTasks(context: RunContext, tasks: WorkerTask[], plan: string, operation: Operation) {
+    setStatus(`Review · ${AGENT_LABELS[commander]} is checking cross-file integration…`);
+    const reply = await requestAgent(
+      commander, REVIEW_RULE, context.mission, context.workspaceDir,
+      JSON.stringify(tasks.map(({ agent, assignedRole, output }) => ({ agent, assignedRole, output }))),
+    );
+    if (operation.stopped) return tasks;
+    setCommanderPlanLog(`${plan}\n\n[Review]\n${reply.trim()}`);
+    if (reply.trim() === "APPROVED") return tasks;
+    const reviewTask: WorkerTask = {
+      id: Math.max(...tasks.map(({ id }) => id)) + 1,
+      agent: commander,
+      assignedRole: "Cross-review additions",
+      prompt: context.mission,
+      output: "",
+      feedbackInput: "",
+    };
+    const reviewed = await mergeCorrections([...tasks, reviewTask], reply, tasks.length);
+    return reviewed.filter((task) => task.id !== reviewTask.id || task.output.trim());
   }
 
   async function handleStartCommand() {
-    if (connectingAgent) return;
-    if (!mission.trim()) {
-      setStatus("목표를 입력하세요.");
+    if (activeOperation.current || connectingAgent || pickingWorkspace) return;
+    const goal = mission.trim();
+    if (!goal) {
+      setStatus("Enter a project goal.");
       return;
     }
-
-    const otherWorkers = ALL_AGENTS.filter(
-      (a) => a !== commander && enabledWorkers[a]
-    );
-    const participants: AgentType[] = commanderSelfWork
-      ? [commander, ...otherWorkers]
-      : otherWorkers;
-
     if (participants.length === 0) {
-      setStatus("최소 1명 이상의 실행 에이전트를 선택하세요.");
+      setStatus("Select at least one agent to implement the task.");
       return;
     }
 
-    const currentRunId = Date.now();
-    runIdRef.current = currentRunId;
-    stopRef.current = false;
-    setIsRunning(true);
-    phaseRef.current = "planning";
-    setStepStage("planning");
-
-    setCommanderPlanLog(`[${AGENT_LABELS[commander]}] 공식 CLI 호출 및 아키텍처 설계 중...`);
+    const context = { mission: goal, workspaceDir: workspacePath.trim() || null };
+    lastContext.current = context;
+    const operation = startOperation("planning");
+    setCommanderPlanLog(`${AGENT_LABELS[commander]} is planning the task…`);
     setWorkerTasks([]);
     setDeployArtifacts([]);
+    setAssetMeta(null);
     setOutputDir("");
-    setDeployErrorLog(null);
-
+    setStatus(`Plan · ${AGENT_LABELS[commander]} is preparing the task…`);
     try {
-      const workerNames = otherWorkers.map((w) => `"${w}"`).join(", ");
-      const participantNames = participants.map((p) => `"${p}"`).join(", ");
-      const fileRule = `모든 코드 블록의 첫 줄에는 반드시 저장할 상대 파일 경로 주석을 적어라 (예: // file: src/main.ts 또는 -- file: ServerScriptService/Main.lua 또는 # file: scripts/model.py).`;
+      const instructions = [
+        "You are the architecture commander. Choose a direct implementation for a simple task or delegate a multi-file or mixed-stack task.",
+        commanderSelfWork ? "" : "The commander is excluded from implementation. Always delegate.",
+        `Allowed implementation agents: ${participants.join(", ")}.`,
+        `For direct implementation, output code blocks only. ${FILE_RULE} Use import bpy for Blender Python.`,
+        "For delegation, output only one JSON object with this shape: " +
+          '{"mode":"delegate","architecture":"one-line design","tasks":[{"agent":"allowed agent","role":"implementation role","prompt":"specific instructions"}]}.',
+        "For a 3D worker, request complete Blender Python code using import bpy.",
+      ].filter(Boolean).join("\n");
+      const plan = await requestAgent(commander, instructions, goal, context.workspaceDir);
+      if (operation.stopped) return;
+      setCommanderPlanLog(plan);
 
-      const commanderInstruction = `너는 이 프로젝트의 총괄 오케스트레이터다. 목표를 보고 아래 두 가지 방식 중 가장 효율적인 하나를 스스로 선택하라.
-
-[경우 A: 단순하거나 단일 파일로 끝나는 작업일 때 -> 혼자 즉시 해결]
-- 분배 JSON을 만들지 말고, 바로 실행 가능한 완성된 코드 블록(\`\`\`)만 작성하고 답변을 끝내라.
-- 3D 모델링 요청이면 반드시 'import bpy'를 포함한 Blender Python 코드만 작성하라.
-- ${fileRule}
-
-[경우 B: 3D 모델링 + 코드가 동시에 필요하거나 여러 모듈로 나뉘는 복합 작업일 때 -> 팀 분배]
-- 직접 코드를 짜지 말고, 투입 가능한 AI 목록 [${participantNames}] (협업 작업자: [${workerNames}])에게 역할을 나누어 아래 JSON 블록만 출력하라:
-\`\`\`json
-{
-  "mode": "delegate",
-  "architecture": "전체 구조 한 줄 요약",
-  "tasks": [
-    {
-      "agent": "ai이름(소문자)",
-      "role": "부여한 역할 한 줄 요약",
-      "prompt": "해당 AI에게 그대로 전달할 구체적인 코드 작성 지시문 (3D 모델링일 경우 'Blender Python(bpy) 코드만 작성하라'고 명시)"
-    }
-  ]
-}
-\`\`\``;
-
-      setStatus(`1단계: ${AGENT_LABELS[commander]} CLI가 작업 규모 판단 및 설계 중...`);
-      const firstResult = await invoke<string>("execute_cli_step", {
-        agent: commander,
-        roleInstruction: commanderInstruction,
-        mission,
-        previousOutput: null,
-      });
-
-      setCommanderPlanLog(firstResult);
-      if (stopRef.current || runIdRef.current !== currentRunId) return;
-
-      const decision = analyzeCommanderResponse(firstResult, participants);
-
-      if (decision.isSolo) {
-        setWorkerTasks(decision.tasks);
-        await runAutoDeploy(mission, decision.tasks, currentRunId);
-        return;
+      let tasks = delegatedTasks(plan, participants, goal);
+      const delegated = tasks.length > 0 || !commanderSelfWork;
+      if (!delegated) {
+        tasks = [{ id: 0, agent: commander, assignedRole: "Direct implementation", prompt: goal, output: plan, feedbackInput: "" }];
+      } else {
+        if (tasks.length === 0) {
+          tasks = [{ id: 0, agent: participants[0], assignedRole: "Implementation", prompt: goal, output: "", feedbackInput: "" }];
+        }
+        setStepStage("coding");
+        setWorkerTasks(tasks);
+        for (let index = 0; index < tasks.length; index += 1) {
+          if (operation.stopped) return;
+          const task = tasks[index];
+          setStatus(`Execute ${index + 1}/${tasks.length} · ${AGENT_LABELS[task.agent]} is implementing ${task.assignedRole}…`);
+          const output = await requestAgent(
+            task.agent, `Assigned role: ${task.assignedRole}\n${FILE_RULE} Output code blocks only.`,
+            task.prompt, context.workspaceDir,
+          );
+          if (operation.stopped) return;
+          tasks = tasks.map((item) => item.id === task.id ? { ...item, output } : item);
+          setWorkerTasks(tasks);
+        }
+        if (crossReview && canCrossReview) tasks = await reviewTasks(context, tasks, plan, operation);
       }
-
-      setWorkerTasks(decision.tasks);
-      phaseRef.current = "coding";
-      setStepStage("coding");
-
-      const completedTasks = [...decision.tasks];
-
-      for (let i = 0; i < completedTasks.length; i++) {
-        if (stopRef.current || runIdRef.current !== currentRunId) break;
-        const task = completedTasks[i];
-
-        setStatus(
-          `2단계 (${i + 1}/${completedTasks.length}): ${AGENT_LABELS[task.agent]} CLI가 [${task.assignedRole}] 구현 중...`
-        );
-        setWorkerTasks((prev) =>
-          prev.map((t) =>
-            t.agent === task.agent ? { ...t, output: `[${AGENT_LABELS[task.agent]} CLI 실행 중...]` } : t
-          )
-        );
-
-        const finalCode = await invoke<string>("execute_cli_step", {
-          agent: task.agent,
-          roleInstruction: `부여받은 담당 역할: ${task.assignedRole}\n설명은 생략하고 즉시 실행 가능한 완성된 코드 블록(\`\`\`)만 작성해라.\n${fileRule}`,
-          mission: task.prompt,
-          previousOutput: null,
-        });
-
-        completedTasks[i] = { ...task, output: finalCode };
-      }
-
-      if (!stopRef.current && runIdRef.current === currentRunId) {
-        await runAutoDeploy(mission, completedTasks, currentRunId);
-      }
-    } catch (err: any) {
-      const msg = typeof err === "string" ? err : err?.message || String(err);
-      setStatus(`실패: ${msg}`);
-      setStepStage("error");
-      setDeployErrorLog(msg);
+      if (operation.stopped) return;
+      setWorkerTasks(tasks);
+      await runAutoDeploy(context, tasks, operation);
+    } catch (error) {
+      if (!operation.stopped) showError(error);
     } finally {
-      phaseRef.current = "idle";
-      setIsRunning(false);
+      finishOperation(operation);
     }
   }
 
-  async function handleSendFeedback(targetAgent: AgentType) {
-    const task = workerTasks.find((t) => t.agent === targetAgent);
-    if (!task || !task.feedbackInput.trim()) return;
+  async function handleSendFeedback(taskId: number) {
+    if (activeOperation.current || connectingAgent) return;
+    const index = workerTasks.findIndex(({ id }) => id === taskId);
+    const task = workerTasks[index];
+    const context = lastContext.current;
+    if (!task || !task.feedbackInput.trim() || !context) return;
 
-    const feedbackText = task.feedbackInput.trim();
-    const currentRunId = Date.now();
-    runIdRef.current = currentRunId;
-    stopRef.current = false;
-    setIsRunning(true);
-    phaseRef.current = "coding";
-    setStepStage("coding");
-
-    setWorkerTasks((prev) =>
-      prev.map((t) =>
-        t.agent === targetAgent
-          ? { ...t, feedbackInput: "", output: `[수정 반영 중: "${feedbackText}"...]` }
-          : t
-      )
-    );
-
+    const operation = startOperation("coding");
+    setStatus(`Refine · ${AGENT_LABELS[task.agent]} is applying your feedback…`);
     try {
-      setStatus(`${AGENT_LABELS[targetAgent]} CLI 수정 피드백 반영 중...`);
-      const updatedCode = await invoke<string>("execute_cli_step", {
-        agent: targetAgent,
-        roleInstruction: `사용자의 수정 피드백을 반영하여 기존 코드를 개선해라. 설명 없이 전체 완성된 코드 블록(\`\`\`)만 출력해라.`,
-        mission: `[수정 요청]\n${feedbackText}`,
-        previousOutput: task.output,
-      });
-
-      const updatedTasks = workerTasks.map((t) =>
-        t.agent === targetAgent ? { ...t, output: updatedCode, feedbackInput: "" } : t
+      const updatedCode = await requestAgent(
+        task.agent, `Apply the feedback. ${FILE_RULE} Return only the changed file blocks.`,
+        `[Original Mission]\n${context.mission}\n\n[Refinement Request]\n${task.feedbackInput.trim()}`,
+        context.workspaceDir, task.output,
       );
-      setWorkerTasks(updatedTasks);
-
-      if (!stopRef.current && runIdRef.current === currentRunId) {
-        await runAutoDeploy(mission, updatedTasks, currentRunId);
-      }
-    } catch (err: any) {
-      const msg = typeof err === "string" ? err : err?.message || String(err);
-      setStatus(`수정 실패: ${msg}`);
-      setStepStage("error");
-      setDeployErrorLog(msg);
+      if (operation.stopped) return;
+      const updated = await mergeCorrections(workerTasks, updatedCode, index);
+      if (operation.stopped) return;
+      const tasks = updated.map((item) => item.id === taskId ? { ...item, feedbackInput: "" } : item);
+      setWorkerTasks(tasks);
+      await runAutoDeploy(context, tasks, operation);
+    } catch (error) {
+      if (!operation.stopped) showError(error);
     } finally {
-      phaseRef.current = "idle";
-      setIsRunning(false);
+      finishOperation(operation);
     }
   }
 
   function handleStop() {
-    stopRef.current = true;
-    runIdRef.current = 0;
-    phaseRef.current = "idle";
-    setIsRunning(false);
-    setStepStage("idle");
-    setStatus("지휘 중단됨");
+    if (!activeOperation.current) return;
+    activeOperation.current.stopped = true;
+    setStatus("Stopping after the current step…");
   }
 
-  function handleCopyCode(agent: string, text: string) {
-    navigator.clipboard.writeText(text);
-    setCopiedAgent(agent);
-    setTimeout(() => setCopiedAgent(null), 1500);
+  async function handleCopyCode(taskId: number, text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedAgent(taskId);
+      setTimeout(() => setCopiedAgent((copied) => copied === taskId ? null : copied), 1500);
+    } catch (error) {
+      setStatus(`Could not copy the output · ${errorMessage(error)}`);
+    }
   }
 
   return (
@@ -503,7 +471,7 @@ function App() {
                 className="btn"
                 disabled={isRunning || connectingAgent !== null}
                 onClick={() => handleSetupCli(agent)}
-                title={connected ? `${AGENT_LABELS[agent]} 연결됨` : `${AGENT_LABELS[agent]} 계정 연결`}
+                title={connected ? `${AGENT_LABELS[agent]} connected` : `Connect ${AGENT_LABELS[agent]}`}
               >
                 <span
                   style={{
@@ -514,7 +482,7 @@ function App() {
                     boxShadow: connected ? "0 0 6px rgba(16, 185, 129, 0.7)" : "none",
                   }}
                 />
-                {agent === connectingAgent ? `${AGENT_LABELS[agent]} 연결 중…` : AGENT_LABELS[agent]}
+                {agent === connectingAgent ? `${AGENT_LABELS[agent]} connecting…` : AGENT_LABELS[agent]}
               </button>
             );
           })}
@@ -574,7 +542,16 @@ function App() {
               onChange={(e) => setCommanderSelfWork(e.target.checked)}
               disabled={isRunning}
             />
-            직접 구현 참여
+            Include Commander
+          </label>
+          <label className="checkbox-label">
+            <input
+              type="checkbox"
+              checked={canCrossReview && crossReview}
+              onChange={(event) => setCrossReview(event.target.checked)}
+              disabled={isRunning || !canCrossReview}
+            />
+            Cross-Review
           </label>
 
           <span style={{ color: "rgba(255,255,255,0.08)" }}>|</span>
@@ -611,27 +588,47 @@ function App() {
                 : undefined
             }
           >
-            {stepStage === "error" ? "03 · Failed" : "03 · Verified"}
+            {stepStage === "error"
+              ? "03 · Failed"
+              : stepStage === "done" && !deployArtifacts.some((item) => item.verified)
+                ? "03 · Saved"
+                : "03 · Verified"}
           </span>
         </div>
+      </div>
+
+      <div className="feedback-bar">
+        <label htmlFor="workspace-path">Workspace</label>
+        <input
+          id="workspace-path"
+          className="feedback-input"
+          type="text"
+          placeholder="Existing folder path or leave blank for a new workspace"
+          value={workspacePath}
+          onChange={(event) => setWorkspacePath(event.target.value)}
+          disabled={isRunning || pickingWorkspace}
+        />
+        <button className="btn" onClick={handlePickWorkspace} disabled={isRunning || pickingWorkspace}>
+          Browse
+        </button>
       </div>
 
       <div className="mission-box">
         <textarea
           className="mission-input"
           rows={2}
-          placeholder="무엇을 만들까요? 예: '로블록스용 사이버펑크 드론 3D 모델 만들어줘' -> Blender 빌드 + roblox_asset.glb 자동 추출 및 검증까지 원클릭으로 완료됩니다."
+          placeholder="Describe the software change or 3D asset you want to build."
           value={mission}
           onChange={(e) => setMission(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey && !isRunning) {
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !isRunning) {
               e.preventDefault();
               handleStartCommand();
             }
           }}
         />
         {!isRunning ? (
-              <button className="btn btn-primary mission-submit" onClick={handleStartCommand} disabled={connectingAgent !== null}>
+          <button className="btn btn-primary mission-submit" onClick={handleStartCommand} disabled={connectingAgent !== null || pickingWorkspace}>
             Run
           </button>
         ) : (
@@ -663,15 +660,20 @@ function App() {
               <div className="panel-header">
                 <div className="panel-title">
                   <span style={{ color: deployErrorLog ? "#fda4af" : "#6ee7b7" }}>
-                    {deployErrorLog ? "VERIFICATION FAILED" : "VERIFIED ARTIFACTS · DEPLOYED"}
+                    {deployErrorLog ? "VERIFICATION FAILED" : "WORKSPACE ARTIFACTS"}
                   </span>
                   {outputDir && <span className="role-tag">{outputDir}</span>}
+                  {assetMeta && (
+                    <span className="role-tag" title={`${assetMeta.mesh_count} meshes${assetMeta.decimated ? " · decimated" : ""}`}>
+                      {assetMeta.triangle_count.toLocaleString("en-US")} triangles · {assetMeta.dimensions_meters.map((value) => value.toFixed(2)).join(" × ")} m
+                    </span>
+                  )}
                 </div>
                 {outputDir && (
                   <button
                     className="btn btn-primary"
                     style={{ height: "24px", fontSize: "11px" }}
-                    onClick={() => invoke("open_folder_in_explorer", { folderPath: outputDir })}
+                    onClick={handleOpenOutput}
                   >
                     Open Folder
                   </button>
@@ -684,9 +686,9 @@ function App() {
                 </pre>
               ) : (
                 <div style={{ padding: "10px 14px", display: "flex", flexWrap: "wrap", gap: "8px" }}>
-                  {deployArtifacts.map((art, idx) => (
+                  {deployArtifacts.map((art) => (
                     <div
-                      key={idx}
+                      key={art.rel_path}
                       style={{
                         display: "flex",
                         alignItems: "center",
@@ -716,6 +718,9 @@ function App() {
                       <span style={{ color: "#71717a", fontSize: "11px" }}>
                         ({Math.max(1, Math.round(art.size_bytes / 1024))} KB)
                       </span>
+                      <span style={{ color: "#a1a1aa", fontSize: "11px" }}>
+                        {art.verified ? "Verified" : "Saved"}
+                      </span>
                     </div>
                   ))}
                 </div>
@@ -726,14 +731,14 @@ function App() {
           {workerTasks.length === 0 ? (
             <div className="empty-state">
               <strong style={{ color: "#a1a1aa", fontSize: "13px" }}>Ready to Orchestrate</strong>
-              <span>상단 GEMINI · CHATGPT · CLAUDE 버튼에서 계정을 연결한 뒤 Run을 누르세요.</span>
+              <span>Connect your agents, choose a workspace, and select Run.</span>
             </div>
           ) : (
             workerTasks.map((task) => {
               const isCommanderCard = task.agent === commander;
               return (
                 <div
-                  key={task.agent}
+                  key={task.id}
                   className={`worker-card ${isCommanderCard ? "is-commander" : ""}`}
                 >
                   <div className="panel-header">
@@ -747,9 +752,9 @@ function App() {
                     </div>
                     <button
                       className="copy-btn"
-                      onClick={() => handleCopyCode(task.agent, task.output)}
+                      onClick={() => handleCopyCode(task.id, task.output)}
                     >
-                      {copiedAgent === task.agent ? "Copied" : "Copy"}
+                      {copiedAgent === task.id ? "Copied" : "Copy"}
                     </button>
                   </div>
 
@@ -759,24 +764,24 @@ function App() {
                     <input
                       className="feedback-input"
                       type="text"
-                      placeholder={`${AGENT_LABELS[task.agent]} 결과물 수정 지시 후 Enter (수정 후 자동 재검증)`}
+                      placeholder="Describe a change to this output"
                       value={task.feedbackInput}
                       onChange={(e) => {
                         const val = e.target.value;
                         setWorkerTasks((prev) =>
-                          prev.map((t) => (t.agent === task.agent ? { ...t, feedbackInput: val } : t))
+                          prev.map((t) => (t.id === task.id ? { ...t, feedbackInput: val } : t))
                         );
                       }}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter" && !isRunning) {
-                          handleSendFeedback(task.agent);
+                        if (e.key === "Enter" && !e.nativeEvent.isComposing && !isRunning) {
+                          handleSendFeedback(task.id);
                         }
                       }}
                     />
                     <button
                       className="btn"
-                      disabled={isRunning}
-                      onClick={() => handleSendFeedback(task.agent)}
+                      disabled={isRunning || !task.feedbackInput.trim()}
+                      onClick={() => handleSendFeedback(task.id)}
                     >
                       Refine
                     </button>
