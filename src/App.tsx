@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { join } from "@tauri-apps/api/path";
 import "./App.css";
 
 type AgentType = "gemini" | "chatgpt" | "claude";
@@ -13,6 +14,7 @@ interface WorkerTask {
   prompt: string;
   output: string;
   feedbackInput: string;
+  dependsOn: AgentType[];
 }
 
 interface GeneratedArtifact {
@@ -20,7 +22,7 @@ interface GeneratedArtifact {
   rel_path: string;
   size_bytes: number;
   verified: boolean;
-  kind: "glb" | "fbx" | "blend" | "metadata" | "code";
+  kind: "glb" | "fbx" | "blend" | "metadata" | "preview" | "code";
 }
 
 interface AssetMeta {
@@ -40,11 +42,14 @@ interface DeployResult {
   output_dir: string;
   artifacts: GeneratedArtifact[];
   asset_meta: AssetMeta | null;
+  blender_sources: { path: string; contents: string; owner: number }[];
+  applied_files: Record<string, string>;
 }
 
 interface RunContext {
   mission: string;
   workspaceDir: string | null;
+  appliedFiles: Record<string, string>;
 }
 
 interface Operation {
@@ -58,16 +63,20 @@ const AGENT_LABELS: Record<AgentType, string> = {
 };
 
 const ALL_AGENTS: AgentType[] = ["gemini", "chatgpt", "claude"];
+const CLAUDE_PLAN_NOTICE = "Claude Code requires an eligible plan. Free plans can’t connect.";
 const MAX_RETRIES = 2;
 const FILE_RULE = [
-  "Return complete file contents in Markdown code blocks.",
+  "Return one Markdown code block per file and leave file writes to Triduo.",
   "Start every block with a workspace-relative path header, such as // file: src/main.ts or # file: scripts/model.py.",
-  "Use full file replacements and let Triduo write and verify the files.",
-].join(" ");
+  "For a new file, return its full contents. For an existing workspace file, return one or more blocks in this exact format under the path header:",
+  "<<<<<<< SEARCH\nexact, unique existing lines\n=======\nreplacement lines\n>>>>>>> REPLACE",
+  "Match the current on-disk source. Later SEARCH blocks can match changes from earlier blocks in the same file. Omit placeholder comments.",
+].join("\n");
 const REVIEW_RULE =
   "Inspect all worker outputs for cross-file import mismatches, missing types, or runtime bugs. " +
   "If everything is consistent, reply ONLY with APPROVED. " +
-  "If fixes are needed, output ONLY the corrected complete file code blocks with # file: / // file: headers.";
+  "When correcting a worker's pending edit, return the full set of intended changes against the current on-disk file. " +
+  "Output only corrected file blocks.\n" + FILE_RULE;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -78,27 +87,66 @@ function isAgent(value: unknown): value is AgentType {
 }
 
 function delegatedTasks(plan: string, participants: AgentType[], mission: string): WorkerTask[] {
-  const json = plan.match(/```json\s*\n([\s\S]*?)```/i)?.[1] ?? plan.trim();
+  const json = plan.trim().match(/^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i)?.[1] ?? plan.trim();
+  let parsed: { mode?: unknown; tasks?: unknown };
   try {
-    const parsed: { mode?: unknown; tasks?: unknown } = JSON.parse(json);
-    if (parsed?.mode !== "delegate" || !Array.isArray(parsed.tasks)) return [];
-    return parsed.tasks.flatMap((task: unknown, id: number): WorkerTask[] => {
-      if (!task || typeof task !== "object") return [];
-      const fields = task as { agent?: unknown; role?: unknown; prompt?: unknown };
-      const candidate = typeof fields.agent === "string" ? fields.agent.toLowerCase() : "";
-      const agent = isAgent(candidate) && participants.includes(candidate) ? candidate : participants[0];
-      return [{
-        id,
-        agent,
-        assignedRole: typeof fields.role === "string" && fields.role.trim() ? fields.role : "Implementation",
-        prompt: typeof fields.prompt === "string" && fields.prompt.trim() ? fields.prompt : mission,
-        output: "",
-        feedbackInput: "",
-      }];
-    });
+    parsed = JSON.parse(json);
   } catch {
+    if (/"mode"\s*:\s*"delegate"/.test(json)) throw new Error("The Commander returned invalid delegation JSON.");
     return [];
   }
+  if (parsed?.mode !== "delegate") return [];
+  if (!Array.isArray(parsed.tasks) || parsed.tasks.length === 0) {
+    throw new Error("The Commander must assign at least one delegation task.");
+  }
+  const assigned = new Set<AgentType>();
+  return parsed.tasks.map((task: unknown, id: number): WorkerTask => {
+    if (!task || typeof task !== "object") throw new Error(`Delegation task ${id + 1} is invalid.`);
+    const fields = task as { agent?: unknown; role?: unknown; prompt?: unknown; depends_on?: unknown };
+    const agent = typeof fields.agent === "string" ? fields.agent.trim().toLowerCase() : "";
+    if (!isAgent(agent) || !participants.includes(agent)) {
+      throw new Error(`Delegation task ${id + 1} requires an enabled agent.`);
+    }
+    if (assigned.has(agent)) throw new Error(`The Commander assigned more than one task to ${agent}.`);
+    assigned.add(agent);
+    const dependencies = fields.depends_on === undefined ? [] : fields.depends_on;
+    if (!Array.isArray(dependencies)) throw new Error(`Task ${agent} needs a depends_on array.`);
+    const dependsOn = dependencies.map((value: unknown) => {
+      const dependency = typeof value === "string" ? value.trim().toLowerCase() : "";
+      if (!isAgent(dependency) || dependency === agent) {
+        throw new Error(`Task ${agent} has an invalid dependency.`);
+      }
+      return dependency;
+    });
+    return {
+      id, agent, dependsOn: [...new Set(dependsOn)],
+      assignedRole: typeof fields.role === "string" && fields.role.trim() ? fields.role : "Implementation",
+      prompt: typeof fields.prompt === "string" && fields.prompt.trim() ? fields.prompt : mission,
+      output: "",
+      feedbackInput: "",
+    };
+  });
+}
+
+function taskWaves(tasks: WorkerTask[]): WorkerTask[][] {
+  const agents = new Set(tasks.map(({ agent }) => agent));
+  for (const task of tasks) {
+    const missing = task.dependsOn.find((agent) => !agents.has(agent));
+    if (missing) throw new Error(`Task ${task.agent} depends on unassigned agent ${missing}.`);
+  }
+  const waves: WorkerTask[][] = [];
+  const finished = new Set<AgentType>();
+  let pending = tasks;
+  while (pending.length) {
+    const ready = pending.filter((task) => task.dependsOn.every((agent) => finished.has(agent)));
+    if (ready.length === 0) {
+      throw new Error(`The Commander created a dependency cycle involving ${pending.map(({ agent }) => agent).join(", ")}.`);
+    }
+    waves.push(ready);
+    ready.forEach(({ agent }) => finished.add(agent));
+    pending = pending.filter(({ agent }) => !finished.has(agent));
+  }
+  return waves;
 }
 
 function payloadOf(tasks: WorkerTask[]): [AgentType, string][] {
@@ -133,6 +181,7 @@ function App() {
   });
   const [status, setStatus] = useState("Ready");
   const [connectingAgent, setConnectingAgent] = useState<AgentType | null>(null);
+  const [claudeSignInStarted, setClaudeSignInStarted] = useState(false);
   const [stepStage, setStepStage] = useState<Stage>("idle");
   const [commander, setCommander] = useState<AgentType>("gemini");
   const [commanderSelfWork, setCommanderSelfWork] = useState(true);
@@ -171,10 +220,20 @@ function App() {
     try {
       setStatus(await invoke<string>("setup_cli_agent", { agent }));
     } catch (error) {
-      setStatus(`Account connection failed · ${errorMessage(error)}`);
+      const message = errorMessage(error);
+      if (agent === "claude") {
+        setStatus(message === "Claude sign-in canceled." ? message : `${message} ${CLAUDE_PLAN_NOTICE}`);
+      } else {
+        setStatus(`Account connection failed · ${message}`);
+      }
     } finally {
       setConnectingAgent(null);
+      setClaudeSignInStarted(false);
     }
+  }
+
+  function cancelClaudeSignIn() {
+    void invoke("cancel_claude_sign_in").catch((error) => setStatus(errorMessage(error)));
   }
 
   async function handleLaunchTool(tool: string) {
@@ -215,9 +274,11 @@ function App() {
     });
     void authListener.then(() => invoke("check_auth_status")).catch(() => {});
     const setupListener = listen<string>("agent-setup-status", ({ payload }) => setStatus(payload));
+    const claudeListener = listen("claude-sign-in-started", () => setClaudeSignInStarted(true));
     return () => {
       void authListener.then((unlisten) => unlisten());
       void setupListener.then((unlisten) => unlisten());
+      void claudeListener.then((unlisten) => unlisten());
     };
   }, []);
 
@@ -247,15 +308,66 @@ function App() {
     setStatus(message);
   }
 
-  async function runAutoDeploy(context: RunContext, initialTasks: WorkerTask[], operation: Operation) {
+  function deploy(context: RunContext, tasks: WorkerTask[], visualRevision = false) {
+    return invoke<DeployResult>("auto_deploy_outputs", {
+      mission: context.mission,
+      outputs: payloadOf(tasks),
+      workspaceDir: context.workspaceDir,
+      appliedFiles: context.appliedFiles,
+      visualRevision,
+      openTools: false,
+    });
+  }
+
+  async function critiqueAsset(
+    context: RunContext, tasks: WorkerTask[], result: DeployResult, operation: Operation, feedback?: string,
+  ) {
+    const sources = result.blender_sources;
+    const owner = tasks[sources[0].owner];
+    setStatus(`Visual review · ${AGENT_LABELS[owner.agent]} is checking the three Blender views…`);
+    const revision = await invoke<string | null>("critique_3d_render", {
+      agent: owner.agent,
+      mission: [
+        ...new Set([context.mission, ...sources.map((source) => tasks[source.owner].prompt)]),
+        feedback ? `[Refinement Request]\n${feedback}` : "",
+      ].filter(Boolean).join("\n\n"),
+      previewPath: await join(result.output_dir, "preview_sheet.png"),
+      assetMetaJson: JSON.stringify(result.asset_meta),
+      bpyCode: sources.map(({ path, contents }) => `# file: ${path}\n${contents}`).join("\n\n"),
+    });
+    if (operation.stopped) return "";
+    if (revision === null) return `${result.message} · Visual review passed`;
+
+    const fenceEnd = revision.indexOf("\n");
+    const body = revision.slice(fenceEnd + 1).trimStart();
+    const header = body.match(/^(?:#|\/\/|--)\s*file(?:path)?:[ \t]*([^\r\n]+)\r?\n/);
+    const file = header
+      ? sources.find(({ path }) => path === header[1].trim().replace(/^[`"]|[`"]$/g, "").replace(/\\/g, "/"))
+      : sources.length === 1 ? sources[0] : undefined;
+    if (!file) throw new Error("Visual review did not identify an existing Blender script.");
+
+    const correction = `${revision.slice(0, fenceEnd + 1)}# file: ${file.path}\n${body.slice(header?.[0].length ?? 0)}`;
+    const revisedTasks = await mergeCorrections(tasks, correction, file.owner);
+    if (operation.stopped) return "";
+    setStatus("Rebuilding the Blender asset with the visual correction…");
+    const revised = await deploy(context, revisedTasks, true);
+    if (!revised.success) throw new Error(revised.error_log || revised.message);
+    context.appliedFiles = revised.applied_files;
+    setWorkerTasks(revisedTasks);
+    setDeployArtifacts(revised.artifacts);
+    setAssetMeta(revised.asset_meta);
+    if (operation.stopped) return "";
+    return `${revised.message} · Rebuilt with the visual correction`;
+  }
+
+  async function runAutoDeploy(context: RunContext, initialTasks: WorkerTask[], operation: Operation, feedback?: string) {
     let tasks = initialTasks;
     for (let attempt = 0; attempt <= MAX_RETRIES && !operation.stopped; attempt += 1) {
       setStepStage("deploying");
       setDeployErrorLog(null);
       setStatus(attempt === 0 ? "Writing files and verifying the workspace…" : `Verifying repair ${attempt}/${MAX_RETRIES}…`);
-      const result = await invoke<DeployResult>("auto_deploy_outputs", {
-        mission: context.mission, outputs: payloadOf(tasks), workspaceDir: context.workspaceDir,
-      });
+      const result = await deploy(context, tasks);
+      context.appliedFiles = result.applied_files;
 
       if (result.output_dir) {
         context.workspaceDir = result.output_dir;
@@ -265,8 +377,20 @@ function App() {
       setDeployArtifacts(result.artifacts);
       setAssetMeta(result.asset_meta);
       if (result.success) {
+        let summary = result.message;
+        if (result.asset_meta && result.blender_sources.length) {
+          try {
+            summary = await critiqueAsset(context, tasks, result, operation, feedback);
+          } catch (error) {
+            summary += ` · Visual review or rebuild failed: ${errorMessage(error)}`;
+          }
+        }
+        if (operation.stopped) return;
+        void invoke("open_deployed_workspace", {
+          workspaceDir: result.output_dir, blender: result.asset_meta !== null,
+        }).catch(() => {});
         setStepStage("done");
-        setStatus(result.message);
+        setStatus(summary);
         return;
       }
 
@@ -282,7 +406,7 @@ function App() {
       setStatus(`Repair ${attempt + 1}/${MAX_RETRIES} · ${AGENT_LABELS[task.agent]} is addressing verification errors…`);
       const correction = await requestAgent(
         task.agent,
-        `Fix the reported verification error. ${FILE_RULE} Return the changed files only. If a response was malformed, return its complete replacement.`,
+        `Fix the reported verification error. ${FILE_RULE}\nReturn the changed file blocks only. If the entire output was malformed, regenerate every file block for the affected task.`,
         [context.mission, result.failed_file ? `[Affected File]\n${result.failed_file}` : "", `[Verification Error]\n${result.error_log}`]
           .filter(Boolean).join("\n\n"),
         context.workspaceDir,
@@ -312,6 +436,7 @@ function App() {
       prompt: context.mission,
       output: "",
       feedbackInput: "",
+      dependsOn: [],
     };
     const reviewed = await mergeCorrections([...tasks, reviewTask], reply, tasks.length);
     return reviewed.filter((task) => task.id !== reviewTask.id || task.output.trim());
@@ -329,7 +454,7 @@ function App() {
       return;
     }
 
-    const context = { mission: goal, workspaceDir: workspacePath.trim() || null };
+    const context: RunContext = { mission: goal, workspaceDir: workspacePath.trim() || null, appliedFiles: {} };
     lastContext.current = context;
     const operation = startOperation("planning");
     setCommanderPlanLog(`${AGENT_LABELS[commander]} is planning the task…`);
@@ -345,7 +470,8 @@ function App() {
         `Allowed implementation agents: ${participants.join(", ")}.`,
         `For direct implementation, output code blocks only. ${FILE_RULE} Use import bpy for Blender Python.`,
         "For delegation, output only one JSON object with this shape: " +
-          '{"mode":"delegate","architecture":"one-line design","tasks":[{"agent":"allowed agent","role":"implementation role","prompt":"specific instructions"}]}.',
+          '{"mode":"delegate","architecture":"one-line design","tasks":[{"agent":"allowed agent","role":"implementation role","prompt":"specific instructions","depends_on":[]}]}.',
+        "Assign at most one task per agent and one owner per file. In depends_on, list only assigned agents whose outputs this task needs. Use [] for independent tasks. Avoid dependency cycles.",
         "For a 3D worker, request complete Blender Python code using import bpy.",
       ].filter(Boolean).join("\n");
       const plan = await requestAgent(commander, instructions, goal, context.workspaceDir);
@@ -355,23 +481,36 @@ function App() {
       let tasks = delegatedTasks(plan, participants, goal);
       const delegated = tasks.length > 0 || !commanderSelfWork;
       if (!delegated) {
-        tasks = [{ id: 0, agent: commander, assignedRole: "Direct implementation", prompt: goal, output: plan, feedbackInput: "" }];
+        tasks = [{ id: 0, agent: commander, assignedRole: "Direct implementation", prompt: goal, output: plan, feedbackInput: "", dependsOn: [] }];
       } else {
         if (tasks.length === 0) {
-          tasks = [{ id: 0, agent: participants[0], assignedRole: "Implementation", prompt: goal, output: "", feedbackInput: "" }];
+          tasks = [{ id: 0, agent: participants[0], assignedRole: "Implementation", prompt: goal, output: "", feedbackInput: "", dependsOn: [] }];
         }
         setStepStage("coding");
         setWorkerTasks(tasks);
-        for (let index = 0; index < tasks.length; index += 1) {
+        const completed = new Map<AgentType, string>();
+        for (const wave of taskWaves(tasks)) {
           if (operation.stopped) return;
-          const task = tasks[index];
-          setStatus(`Execute ${index + 1}/${tasks.length} · ${AGENT_LABELS[task.agent]} is implementing ${task.assignedRole}…`);
-          const output = await requestAgent(
-            task.agent, `Assigned role: ${task.assignedRole}\n${FILE_RULE} Output code blocks only.`,
-            task.prompt, context.workspaceDir,
-          );
+          setStatus(`Execute ${completed.size}/${tasks.length} complete · ${wave.map(({ agent }) => AGENT_LABELS[agent]).join(", ")} working…`);
+          const replies = await Promise.all(wave.map(async (task) => {
+            const upstream = task.dependsOn.map((agent) => ({ agent, output: completed.get(agent) }));
+            try {
+              const output = await requestAgent(
+                task.agent, `Assigned role: ${task.assignedRole}\n${FILE_RULE}\nOutput code blocks only.`,
+                task.prompt === goal ? goal : `${goal}\n\n[Assigned Task]\n${task.prompt}`,
+                context.workspaceDir, upstream.length ? JSON.stringify(upstream) : null,
+              );
+              return { agent: task.agent, output };
+            } catch (error) {
+              return { agent: task.agent, error: errorMessage(error) };
+            }
+          }));
           if (operation.stopped) return;
-          tasks = tasks.map((item) => item.id === task.id ? { ...item, output } : item);
+          for (const reply of replies) {
+            if (reply.error !== undefined) throw new Error(`${AGENT_LABELS[reply.agent]} · ${reply.error}`);
+            completed.set(reply.agent, reply.output);
+          }
+          tasks = tasks.map((task) => ({ ...task, output: completed.get(task.agent) ?? "" }));
           setWorkerTasks(tasks);
         }
         if (crossReview && canCrossReview) tasks = await reviewTasks(context, tasks, plan, operation);
@@ -406,7 +545,7 @@ function App() {
       if (operation.stopped) return;
       const tasks = updated.map((item) => item.id === taskId ? { ...item, feedbackInput: "" } : item);
       setWorkerTasks(tasks);
-      await runAutoDeploy(context, tasks, operation);
+      await runAutoDeploy(context, tasks, operation, task.feedbackInput.trim());
     } catch (error) {
       if (!operation.stopped) showError(error);
     } finally {
@@ -471,7 +610,8 @@ function App() {
                 className="btn"
                 disabled={isRunning || connectingAgent !== null}
                 onClick={() => handleSetupCli(agent)}
-                title={connected ? `${AGENT_LABELS[agent]} connected` : `Connect ${AGENT_LABELS[agent]}`}
+                title={connected ? `${AGENT_LABELS[agent]} connected`
+                  : agent === "claude" ? CLAUDE_PLAN_NOTICE : `Connect ${AGENT_LABELS[agent]}`}
               >
                 <span
                   style={{
@@ -519,6 +659,13 @@ function App() {
           </div>
         </div>
       </header>
+
+      {connectingAgent === "claude" && (
+        <div className="feedback-bar">
+          <span role="status">{CLAUDE_PLAN_NOTICE}</span>
+          {claudeSignInStarted && <button type="button" className="btn" onClick={cancelClaudeSignIn}>Cancel</button>}
+        </div>
+      )}
 
       <div className="control-bar">
         <div className="agent-group">

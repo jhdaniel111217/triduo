@@ -44,7 +44,23 @@ impl GoogleConnection {
     }
 
     pub fn prompt(&self, data_dir: &Path, text: &str) -> Result<String, String> {
-        self.with_connection(data_dir, false, |connection| connection.prompt(text))
+        self.with_connection(data_dir, false, |connection| {
+            connection.prompt(vec![json!({"type": "text", "text": text})])
+        })
+    }
+
+    pub fn prompt_with_image(
+        &self,
+        data_dir: &Path,
+        text: &str,
+        image_base64: &str,
+    ) -> Result<String, String> {
+        self.with_connection(data_dir, false, |connection| {
+            connection.prompt(vec![
+                json!({"type": "text", "text": text}),
+                json!({"type": "image", "mimeType": "image/png", "data": image_base64}),
+            ])
+        })
     }
 
     fn with_connection<T>(
@@ -269,7 +285,7 @@ impl Connection {
             .ok_or_else(|| RpcError::Process("Gemini 세션 ID가 반환되지 않았습니다.".to_string()))
     }
 
-    fn prompt(&mut self, prompt: &str) -> Result<String, String> {
+    fn prompt(&mut self, prompt: Vec<Value>) -> Result<String, String> {
         let session_id = match self.first_session.take() {
             Some(session_id) => session_id,
             None => self.new_session().map_err(RpcError::message)?,
@@ -279,7 +295,7 @@ impl Connection {
                 "session/prompt",
                 json!({
                     "sessionId": session_id,
-                    "prompt": [{"type": "text", "text": prompt}]
+                    "prompt": prompt
                 }),
                 PROMPT_TIMEOUT,
             )
