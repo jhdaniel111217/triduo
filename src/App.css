@@ -76,6 +76,16 @@ body {
   -webkit-app-region: no-drag;
 }
 
+.brand-group {
+  min-width: 0;
+}
+
+.brand-logo,
+.topbar-actions,
+.pulse-dot {
+  flex-shrink: 0;
+}
+
 .brand-logo {
   display: flex;
   align-items: center;
@@ -104,6 +114,13 @@ body {
   border: 1px solid var(--border-subtle);
   font-size: 11.5px;
   color: var(--text-secondary);
+  min-width: 0;
+}
+
+.status-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .status-pill.active {
@@ -291,6 +308,7 @@ body {
   gap: 8px;
   font-size: 11px;
   color: var(--text-muted);
+  white-space: nowrap;
 }
 
 .step-badge {
@@ -309,6 +327,11 @@ body {
 .step-badge.done {
   border-color: rgba(16, 185, 129, 0.35);
   color: #6ee7b7;
+}
+
+.step-badge.warning {
+  border-color: rgba(245, 158, 11, 0.4);
+  color: #fcd34d;
 }
 
 /* 커맨드 입력 허브 */
@@ -331,6 +354,7 @@ body {
 
 .mission-input {
   flex: 1;
+  min-width: 0;
   background: transparent;
   border: none;
   outline: none;
@@ -352,17 +376,171 @@ body {
   border-radius: 8px;
 }
 
-/* 워크스페이스 그리드 */
-.workspace-grid {
+.run-timer {
+  align-self: center;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.run-timer strong {
+  color: var(--text-primary);
+  font-weight: 600;
+  margin-left: 4px;
+}
+
+.workspace-content {
   flex: 1;
   min-height: 0;
   padding: 14px 18px 18px;
-  display: grid;
-  grid-template-columns: 360px 1fr;
+  display: flex;
+  flex-direction: column;
   gap: 14px;
+  overflow-y: auto;
 }
 
-.panel,
+.workspace-content > * {
+  flex-shrink: 0;
+}
+
+.results-card,
+.refine-section,
+.code-details {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  padding: 14px;
+}
+
+.results-card {
+  border-color: rgba(16, 185, 129, 0.32);
+  display: grid;
+  gap: 10px;
+}
+
+.results-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.results-header h2,
+.refine-section h2 {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.results-header .btn {
+  flex-shrink: 0;
+}
+
+.result-meta,
+.result-path {
+  color: var(--text-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.result-meta {
+  margin-top: 4px;
+}
+
+.result-path {
+  user-select: text;
+}
+
+.artifact-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  list-style: none;
+}
+
+.artifact-item {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  font-size: 12px;
+}
+
+.artifact-kind {
+  color: #93c5fd;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.artifact-name {
+  overflow-wrap: anywhere;
+  min-width: 0;
+  user-select: text;
+}
+
+.artifact-meta {
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.result-warning,
+.result-error {
+  padding: 8px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.result-warning {
+  background: rgba(245, 158, 11, 0.1);
+  color: #fcd34d;
+}
+
+.result-error {
+  background: rgba(244, 63, 94, 0.1);
+  color: #fda4af;
+}
+
+.result-error .code-viewer {
+  max-height: 8rem;
+  padding: 4px 0 0;
+  color: inherit;
+}
+
+.refine-section {
+  display: grid;
+  gap: 10px;
+}
+
+.refine-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.code-details > summary {
+  cursor: pointer;
+  width: fit-content;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.code-details > .worker-card {
+  margin-top: 12px;
+}
+
+.code-details .code-viewer {
+  max-height: 18rem;
+}
+
 .worker-card {
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
@@ -417,16 +595,8 @@ body {
   user-select: text;
 }
 
-.workers-column {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  min-height: 0;
-  overflow-y: auto;
-}
-
 .empty-state {
-  flex: 1;
+  flex: 1 0 auto;
   border: 1px dashed var(--border-subtle);
   border-radius: 12px;
   display: flex;
@@ -453,6 +623,11 @@ body {
   border-color: var(--border-strong);
 }
 
+.copy-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
 .feedback-bar {
   padding: 8px 12px;
   border-top: 1px solid var(--border-subtle);
@@ -463,6 +638,7 @@ body {
 
 .feedback-input {
   flex: 1;
+  min-width: 0;
   height: 30px;
   padding: 0 10px;
   border-radius: 6px;

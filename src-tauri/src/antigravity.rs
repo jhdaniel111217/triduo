@@ -15,16 +15,26 @@ const SERVER_EXE: &str = "agy_acp_server.exe";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
+const CONNECTION_REQUIRED: &str = "상단 GEMINI 버튼을 눌러 Google 계정을 연결하세요.";
+const SIGN_IN_REQUIRED: &str = "상단 GEMINI 버튼을 눌러 Google 계정으로 로그인하세요.";
 
 #[derive(Default)]
 pub struct GoogleConnection(Mutex<Option<Connection>>);
 
 impl GoogleConnection {
-    pub fn is_connected(&self) -> Option<bool> {
-        self.0
-            .try_lock()
-            .ok()
-            .map(|connection| connection.is_some())
+    pub fn check_saved_session(&self, data_dir: &Path) -> bool {
+        self.with_connection(data_dir, false, |connection| {
+            if connection.first_session.is_none() {
+                connection.first_session =
+                    Some(connection.new_session().map_err(RpcError::message)?);
+            }
+            Ok(())
+        })
+        .is_ok()
+    }
+
+    pub fn requires_sign_in(error: &str) -> bool {
+        matches!(error, CONNECTION_REQUIRED | SIGN_IN_REQUIRED)
     }
 
     pub fn connect(&self, data_dir: &Path, on_login: impl FnOnce()) -> Result<(), String> {
@@ -84,7 +94,7 @@ impl GoogleConnection {
             let exe = install_dir.join(SERVER_EXE);
             if !exe.is_file() {
                 if !allow_install {
-                    return Err("상단 GEMINI 버튼을 눌러 Google 계정을 연결하세요.".to_string());
+                    return Err(CONNECTION_REQUIRED.to_string());
                 }
                 install_server(&install_dir)?;
             }
@@ -194,9 +204,7 @@ impl RpcError {
 
     fn message(self) -> String {
         match self {
-            error if error.is_auth_required() => {
-                "상단 GEMINI 버튼을 눌러 Google 계정으로 로그인하세요.".to_string()
-            }
+            error if error.is_auth_required() => SIGN_IN_REQUIRED.to_string(),
             Self::Process(message) => message,
             Self::Remote(error) => format!(
                 "Gemini 오류: {}",
@@ -318,22 +326,38 @@ impl Connection {
         let id = self.next_id;
         self.next_id += 1;
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
-        let deadline = Instant::now() + timeout;
+        let is_prompt = method == "session/prompt";
+        let mut deadline = Instant::now() + timeout;
+        // Allow another timeout window for a streaming prompt, with a fixed upper bound.
+        let hard_deadline = if is_prompt { deadline + timeout } else { deadline };
+        let mut received_progress = false;
         let mut text = String::new();
         loop {
-            let message = self
-                .output
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .map_err(|error| {
-                    RpcError::Process(match error {
-                        mpsc::RecvTimeoutError::Timeout => {
-                            format!("Gemini 응답 시간이 초과됐습니다 ({method}). 다시 시도하세요.")
-                        }
-                        mpsc::RecvTimeoutError::Disconnected => {
-                            "Gemini 연결이 종료됐습니다. 다시 시도하세요.".to_string()
-                        }
-                    })
-                })?;
+            let wait = deadline.saturating_duration_since(Instant::now());
+            let response = if wait.is_zero() {
+                Err(mpsc::RecvTimeoutError::Timeout)
+            } else {
+                self.output.recv_timeout(wait)
+            };
+            let message = response.map_err(|error| {
+                RpcError::Process(match error {
+                    mpsc::RecvTimeoutError::Timeout => {
+                        let detail = if !is_prompt {
+                            ""
+                        } else if deadline == hard_deadline {
+                            " The request reached its maximum duration."
+                        } else if received_progress {
+                            " Gemini stopped sending updates before completing the response."
+                        } else {
+                            " Gemini sent no text updates for this request."
+                        };
+                        format!("Gemini 응답 시간이 초과됐습니다 ({method}).{detail} 다시 시도하세요.")
+                    }
+                    mpsc::RecvTimeoutError::Disconnected => {
+                        "Gemini 연결이 종료됐습니다. 다시 시도하세요.".to_string()
+                    }
+                })
+            })?;
             if let Some(server_method) = message["method"].as_str() {
                 if let Some(server_id) = message.get("id") {
                     let reply = if server_method == "session/request_permission" {
@@ -342,15 +366,23 @@ impl Connection {
                         json!({"jsonrpc": "2.0", "id": server_id, "error": {"code": -32601, "message": "Method not supported"}})
                     };
                     self.send(&reply)?;
-                } else if method == "session/prompt"
+                } else if is_prompt
                     && server_method == "session/update"
                     && message["params"]["sessionId"] == params["sessionId"]
                 {
                     let update = &message["params"]["update"];
-                    if update["sessionUpdate"] == "agent_message_chunk"
-                        && update["content"]["type"] == "text"
-                    {
-                        text.push_str(update["content"]["text"].as_str().unwrap_or_default());
+                    if update["content"]["type"] == "text" {
+                        let kind = update["sessionUpdate"].as_str();
+                        let chunk = update["content"]["text"].as_str().unwrap_or_default();
+                        if kind == Some("agent_message_chunk") {
+                            text.push_str(chunk);
+                        }
+                        if matches!(kind, Some("agent_message_chunk" | "agent_thought_chunk"))
+                            && !chunk.trim().is_empty()
+                        {
+                            received_progress = true;
+                            deadline = (Instant::now() + timeout).min(hard_deadline);
+                        }
                     }
                 }
             } else if message["id"].as_u64() == Some(id) {

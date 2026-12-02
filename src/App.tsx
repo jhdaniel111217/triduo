@@ -54,6 +54,7 @@ interface RunContext {
 
 interface Operation {
   stopped: boolean;
+  startedAt: number;
 }
 
 const AGENT_LABELS: Record<AgentType, string> = {
@@ -80,6 +81,11 @@ const REVIEW_RULE =
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function formatDuration(seconds: number): string {
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes}m ${String(seconds % 60).padStart(2, "0")}s`;
 }
 
 function isAgent(value: unknown): value is AgentType {
@@ -195,7 +201,9 @@ function App() {
   const [assetMeta, setAssetMeta] = useState<AssetMeta | null>(null);
   const [outputDir, setOutputDir] = useState("");
   const [deployErrorLog, setDeployErrorLog] = useState<string | null>(null);
+  const [visualReviewWarning, setVisualReviewWarning] = useState<string | null>(null);
   const [isRunning, setIsRunning] = useState(false);
+  const [totalSeconds, setTotalSeconds] = useState<number | null>(null);
   const [copiedAgent, setCopiedAgent] = useState<number | null>(null);
 
   const activeOperation = useRef<Operation | null>(null);
@@ -203,6 +211,7 @@ function App() {
   const otherWorkers = ALL_AGENTS.filter((agent) => agent !== commander && enabledWorkers[agent]);
   const participants = commanderSelfWork ? [commander, ...otherWorkers] : otherWorkers;
   const canCrossReview = participants.length >= 2;
+  const hasStarted = isRunning || totalSeconds !== null;
 
   function handleSelectCommander(nextCommander: AgentType) {
     setCommander(nextCommander);
@@ -283,17 +292,20 @@ function App() {
   }, []);
 
   function startOperation(stage: Stage): Operation {
-    const operation = { stopped: false };
+    const operation = { stopped: false, startedAt: performance.now() };
     activeOperation.current = operation;
+    setTotalSeconds(null);
     setIsRunning(true);
     setStepStage(stage);
     setDeployErrorLog(null);
+    setVisualReviewWarning(null);
     return operation;
   }
 
   function finishOperation(operation: Operation) {
     if (activeOperation.current !== operation) return;
     activeOperation.current = null;
+    setTotalSeconds(Math.floor((performance.now() - operation.startedAt) / 1000));
     setIsRunning(false);
     if (operation.stopped) {
       setStepStage("idle");
@@ -382,7 +394,7 @@ function App() {
           try {
             summary = await critiqueAsset(context, tasks, result, operation, feedback);
           } catch (error) {
-            summary += ` · Visual review or rebuild failed: ${errorMessage(error)}`;
+            if (!operation.stopped) setVisualReviewWarning(errorMessage(error));
           }
         }
         if (operation.stopped) return;
@@ -577,7 +589,7 @@ function App() {
             <span className="brand-mark" />
             TRIDUO
           </div>
-          <div className={`status-pill ${isRunning ? "active" : ""}`}>
+          <div className={`status-pill ${isRunning ? "active" : ""}`} role="status" title={status}>
             <span
               className="pulse-dot"
               style={
@@ -588,7 +600,9 @@ function App() {
                   : undefined
               }
             />
-            <span style={stepStage === "error" ? { color: "#fda4af" } : undefined}>{status}</span>
+            <span className="status-text" style={stepStage === "error" ? { color: "#fda4af" } : undefined}>
+              {status}
+            </span>
           </div>
         </div>
 
@@ -728,7 +742,7 @@ function App() {
           </span>
           <span>→</span>
           <span
-            className={`step-badge ${stepStage === "deploying" ? "active" : stepStage === "done" ? "done" : ""}`}
+            className={`step-badge ${stepStage === "deploying" ? "active" : stepStage === "done" ? visualReviewWarning ? "warning" : "done" : ""}`}
             style={
               stepStage === "error"
                 ? { borderColor: "rgba(244, 63, 94, 0.5)", color: "#fda4af", background: "rgba(244, 63, 94, 0.1)" }
@@ -737,9 +751,11 @@ function App() {
           >
             {stepStage === "error"
               ? "03 · Failed"
-              : stepStage === "done" && !deployArtifacts.some((item) => item.verified)
-                ? "03 · Saved"
-                : "03 · Verified"}
+              : stepStage === "done" && visualReviewWarning
+                ? "03 · Review incomplete"
+                : stepStage === "done" && !deployArtifacts.some((item) => item.verified)
+                  ? "03 · Saved"
+                  : stepStage === "done" ? "03 · Verified" : "03 · Verify"}
           </span>
         </div>
       </div>
@@ -774,6 +790,11 @@ function App() {
             }
           }}
         />
+        {totalSeconds !== null && (
+          <span className="run-timer">
+            Total time <strong>{formatDuration(totalSeconds)}</strong>
+          </span>
+        )}
         {!isRunning ? (
           <button className="btn btn-primary mission-submit" onClick={handleStartCommand} disabled={connectingAgent !== null || pickingWorkspace}>
             Run
@@ -785,160 +806,130 @@ function App() {
         )}
       </div>
 
-      <div className="workspace-grid">
-        <section className="panel commander-panel">
-          <div className="panel-header">
-            <div className="panel-title">
-              <span>PLAN · {AGENT_LABELS[commander]}</span>
-            </div>
-            <span className="role-tag">Architecture</span>
-          </div>
-          <pre className="code-viewer">{commanderPlanLog}</pre>
-        </section>
-
-        <section className="workers-column">
-          {(deployArtifacts.length > 0 || deployErrorLog) && (
-            <div
-              className="worker-card"
-              style={{
-                borderColor: deployErrorLog ? "rgba(244, 63, 94, 0.4)" : "rgba(16, 185, 129, 0.35)",
-              }}
-            >
-              <div className="panel-header">
-                <div className="panel-title">
-                  <span style={{ color: deployErrorLog ? "#fda4af" : "#6ee7b7" }}>
-                    {deployErrorLog ? "VERIFICATION FAILED" : "WORKSPACE ARTIFACTS"}
-                  </span>
-                  {outputDir && <span className="role-tag">{outputDir}</span>}
-                  {assetMeta && (
-                    <span className="role-tag" title={`${assetMeta.mesh_count} meshes${assetMeta.decimated ? " · decimated" : ""}`}>
-                      {assetMeta.triangle_count.toLocaleString("en-US")} triangles · {assetMeta.dimensions_meters.map((value) => value.toFixed(2)).join(" × ")} m
-                    </span>
-                  )}
-                </div>
-                {outputDir && (
-                  <button
-                    className="btn btn-primary"
-                    style={{ height: "24px", fontSize: "11px" }}
-                    onClick={handleOpenOutput}
-                  >
-                    Open Folder
-                  </button>
+      <main className="workspace-content">
+        {(deployArtifacts.length > 0 || deployErrorLog || visualReviewWarning) && (
+          <section className="results-card" aria-labelledby="results-heading">
+            <div className="results-header">
+              <div>
+                <h2 id="results-heading">Workspace results</h2>
+                {assetMeta && (
+                  <p className="result-meta" title={`${assetMeta.mesh_count} meshes${assetMeta.decimated ? " · decimated" : ""}`}>
+                    {assetMeta.triangle_count.toLocaleString("en-US")} triangles · {assetMeta.dimensions_meters.map((value) => value.toFixed(2)).join(" × ")} m
+                  </p>
                 )}
               </div>
-
-              {deployErrorLog ? (
-                <pre className="code-viewer" style={{ color: "#fda4af", maxHeight: "140px" }}>
-                  {deployErrorLog}
-                </pre>
-              ) : (
-                <div style={{ padding: "10px 14px", display: "flex", flexWrap: "wrap", gap: "8px" }}>
-                  {deployArtifacts.map((art) => (
-                    <div
-                      key={art.rel_path}
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: "8px",
-                        padding: "6px 10px",
-                        borderRadius: "7px",
-                        backgroundColor: "#111116",
-                        border: "1px solid rgba(255,255,255,0.08)",
-                        fontSize: "12px",
-                      }}
-                    >
-                      <span
-                        style={{
-                          padding: "1px 6px",
-                          borderRadius: "4px",
-                          fontSize: "10px",
-                          fontWeight: 600,
-                          backgroundColor: art.kind === "glb" ? "rgba(16, 185, 129, 0.16)" : "rgba(59, 130, 246, 0.16)",
-                          color: art.kind === "glb" ? "#6ee7b7" : "#93c5fd",
-                        }}
-                      >
-                        {art.kind.toUpperCase()}
-                      </span>
-                      <span style={{ color: "#f4f4f6", fontFamily: "'JetBrains Mono', monospace" }}>
-                        {art.rel_path}
-                      </span>
-                      <span style={{ color: "#71717a", fontSize: "11px" }}>
-                        ({Math.max(1, Math.round(art.size_bytes / 1024))} KB)
-                      </span>
-                      <span style={{ color: "#a1a1aa", fontSize: "11px" }}>
-                        {art.verified ? "Verified" : "Saved"}
-                      </span>
-                    </div>
-                  ))}
-                </div>
+              {outputDir && (
+                <button type="button" className="btn btn-primary" onClick={handleOpenOutput}>
+                  Open Folder
+                </button>
               )}
             </div>
-          )}
 
-          {workerTasks.length === 0 ? (
-            <div className="empty-state">
-              <strong style={{ color: "#a1a1aa", fontSize: "13px" }}>Ready to Orchestrate</strong>
-              <span>Connect your agents, choose a workspace, and select Run.</span>
-            </div>
-          ) : (
-            workerTasks.map((task) => {
-              const isCommanderCard = task.agent === commander;
-              return (
-                <div
-                  key={task.id}
-                  className={`worker-card ${isCommanderCard ? "is-commander" : ""}`}
-                >
-                  <div className="panel-header">
-                    <div className="panel-title">
-                      <span>
-                        {isCommanderCard
-                          ? `COMMANDER · ${AGENT_LABELS[task.agent]}`
-                          : `WORKER · ${AGENT_LABELS[task.agent]}`}
-                      </span>
-                      <span className="role-tag">{task.assignedRole}</span>
-                    </div>
-                    <button
-                      className="copy-btn"
-                      onClick={() => handleCopyCode(task.id, task.output)}
-                    >
-                      {copiedAgent === task.id ? "Copied" : "Copy"}
-                    </button>
-                  </div>
+            {deployArtifacts.length > 0 && (
+              <ul className="artifact-list" aria-label="Generated files">
+                {deployArtifacts.map((art) => (
+                  <li key={art.rel_path} className="artifact-item">
+                    <span className="artifact-kind">{art.kind.toUpperCase()}</span>
+                    <span className="artifact-name">{art.rel_path}</span>
+                    <span className="artifact-meta">
+                      {Math.max(1, Math.round(art.size_bytes / 1024))} KB · {art.verified ? "Verified" : "Saved"}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {outputDir && <p className="result-path" title={outputDir}>{outputDir}</p>}
+            {visualReviewWarning && (
+              <p className="result-warning" role="status">
+                Files saved. Visual review or rebuild could not finish. {visualReviewWarning}
+              </p>
+            )}
+            {deployErrorLog && (
+              <div className="result-error" role="alert">
+                <strong>Verification failed</strong>
+                <pre className="code-viewer">{deployErrorLog}</pre>
+              </div>
+            )}
+          </section>
+        )}
 
-                  <pre className="code-viewer">{task.output}</pre>
+        {workerTasks.length > 0 && (
+          <section className="refine-section" aria-labelledby="refine-heading">
+            <h2 id="refine-heading">Refine result</h2>
+            {workerTasks.map((task) => (
+              <form
+                key={task.id}
+                className="refine-form"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void handleSendFeedback(task.id);
+                }}
+              >
+                {workerTasks.length > 1 && (
+                  <span className="role-tag">{AGENT_LABELS[task.agent]} · {task.assignedRole}</span>
+                )}
+                <input
+                  className="feedback-input"
+                  type="text"
+                  aria-label={`Refine ${AGENT_LABELS[task.agent]} output`}
+                  placeholder="Describe a change to this output"
+                  value={task.feedbackInput}
+                  onChange={(event) => {
+                    const feedbackInput = event.target.value;
+                    setWorkerTasks((previous) =>
+                      previous.map((item) => item.id === task.id ? { ...item, feedbackInput } : item),
+                    );
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && event.nativeEvent.isComposing) event.preventDefault();
+                  }}
+                />
+                <button type="submit" className="btn" disabled={isRunning || !task.feedbackInput.trim()}>
+                  Refine
+                </button>
+              </form>
+            ))}
+          </section>
+        )}
 
-                  <div className="feedback-bar">
-                    <input
-                      className="feedback-input"
-                      type="text"
-                      placeholder="Describe a change to this output"
-                      value={task.feedbackInput}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setWorkerTasks((prev) =>
-                          prev.map((t) => (t.id === task.id ? { ...t, feedbackInput: val } : t))
-                        );
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && !e.nativeEvent.isComposing && !isRunning) {
-                          handleSendFeedback(task.id);
-                        }
-                      }}
-                    />
-                    <button
-                      className="btn"
-                      disabled={isRunning || !task.feedbackInput.trim()}
-                      onClick={() => handleSendFeedback(task.id)}
-                    >
-                      Refine
-                    </button>
-                  </div>
+        {!hasStarted && (
+          <div className="empty-state">
+            <span>Connect your agents, choose a workspace, and select Run.</span>
+          </div>
+        )}
+
+        {hasStarted && (
+          <details className="code-details">
+            <summary>Plan and generated code</summary>
+            <section className="worker-card">
+              <div className="panel-header">
+                <h2 className="panel-title">PLAN · {AGENT_LABELS[commander]}</h2>
+              </div>
+              <pre className="code-viewer">{commanderPlanLog}</pre>
+            </section>
+
+            {workerTasks.map((task) => (
+              <section key={task.id} className="worker-card">
+                <div className="panel-header">
+                  <h2 className="panel-title">
+                    {task.agent === commander ? "COMMANDER" : "WORKER"} · {AGENT_LABELS[task.agent]}
+                    <span className="role-tag">{task.assignedRole}</span>
+                  </h2>
+                  <button
+                    type="button"
+                    className="copy-btn"
+                    disabled={!task.output}
+                    onClick={() => handleCopyCode(task.id, task.output)}
+                  >
+                    {copiedAgent === task.id ? "Copied" : "Copy"}
+                  </button>
                 </div>
-              );
-            })
-          )}
-        </section>
-      </div>
+                <pre className="code-viewer">{task.output}</pre>
+              </section>
+            ))}
+          </details>
+        )}
+      </main>
     </div>
   );
 }

@@ -2487,20 +2487,29 @@ fn cancel_claude_sign_in(login: tauri::State<'_, ClaudeLogin>) -> Result<(), Str
 
 #[tauri::command]
 async fn check_auth_status(app: tauri::AppHandle) -> Result<String, String> {
-    tokio::task::spawn_blocking(move || {
-        if let Some(connected) = app.state::<GoogleConnection>().is_connected() {
-            let _ = app.emit(
-                "agent-auth-status",
-                if connected { "gemini:1" } else { "gemini:0" },
-            );
-        }
+    let gemini_app = app.clone();
+    let gemini = tokio::task::spawn_blocking(move || {
+        let connected = gemini_app
+            .path()
+            .app_local_data_dir()
+            .is_ok_and(|data_dir| {
+                gemini_app
+                    .state::<GoogleConnection>()
+                    .check_saved_session(&data_dir)
+            });
+        let status = if connected { "gemini:1" } else { "gemini:0" };
+        let _ = gemini_app.emit("agent-auth-status", status);
+    });
+    let other_agents = tokio::task::spawn_blocking(move || {
         for cli in BROWSER_CLIS {
             let status = if cli.is_signed_in() { "1" } else { "0" };
             let _ = app.emit("agent-auth-status", format!("{}:{status}", cli.agent));
         }
-    })
-    .await
-    .map_err(|err| format!("Account status check failed: {err}"))?;
+    });
+    let (gemini, other_agents) = tokio::join!(gemini, other_agents);
+    gemini
+        .and(other_agents)
+        .map_err(|err| format!("Account status check failed: {err}"))?;
     Ok("ok".to_string())
 }
 
@@ -2740,12 +2749,15 @@ async fn execute_cli_step(
             let result = worker_app
                 .state::<GoogleConnection>()
                 .prompt(&data_dir, &prompt);
-            let flag = if result.is_ok() {
-                "gemini:1"
-            } else {
-                "gemini:0"
-            };
-            let _ = worker_app.emit("agent-auth-status", flag);
+            match &result {
+                Ok(_) => {
+                    let _ = worker_app.emit("agent-auth-status", "gemini:1");
+                }
+                Err(error) if GoogleConnection::requires_sign_in(error) => {
+                    let _ = worker_app.emit("agent-auth-status", "gemini:0");
+                }
+                Err(_) => {}
+            }
             return result.map_err(|err| english_provider_message(&err));
         }
         run_single_cli_invocation(&selected_agent, &prompt)
