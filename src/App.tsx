@@ -201,8 +201,13 @@ const BENCHMARK_CASES: BenchmarkCase[] = [
   },
 ];
 
-function reviewedOk(outcome: ReviewOutcome) {
-  return outcome === "passed" || outcome === "corrected";
+/** Screenshot reviews per run: up to two rounds of corrections, each checked again by the next round. */
+const REVIEW_ROUNDS = 3;
+
+/** A review counts only once a reviewer approved what was actually built; a last correction nobody re-checked does not. */
+function reviewMiss(name: string, outcome: ReviewOutcome) {
+  if (outcome === "passed") return null;
+  return outcome === "corrected" ? `${name} corrected but not confirmed` : `${name} ${outcome}`;
 }
 
 /** Lists the pass rules a run missed; an empty list means the case passed. */
@@ -213,11 +218,13 @@ function gradeBenchmark(test: BenchmarkCase, report: RunReport): string[] {
   const { expect } = test;
   if (report.warnings.length) failures.push(`${report.warnings.length} warning(s)`);
   if (expect.tests && report.testSuites === 0) failures.push("No test suite ran");
-  if (expect.web && !reviewedOk(report.webReview)) failures.push(`Web review ${report.webReview}`);
+  const webMiss = expect.web ? reviewMiss("Web review", report.webReview) : null;
+  if (webMiss) failures.push(webMiss);
   if (expect.mode) {
     const mode = report.assetMeta?.mode;
     if (mode !== expect.mode) failures.push(`Expected ${expect.mode} mode, got ${mode ?? "no Blender output"}`);
-    if (!reviewedOk(report.visualReview)) failures.push(`Visual review ${report.visualReview}`);
+    const visualMiss = reviewMiss("Visual review", report.visualReview);
+    if (visualMiss) failures.push(visualMiss);
   }
   if (expect.eevee && report.assetMeta?.hero_render !== "eevee") failures.push("No EEVEE hero render");
   return failures;
@@ -763,11 +770,15 @@ function App() {
 
   async function critiqueAsset(
     context: RunContext, tasks: WorkerTask[], result: DeployResult, operation: Operation, feedback?: string,
-  ) {
+    roundsLeft = REVIEW_ROUNDS,
+  ): Promise<string> {
     const sources = result.blender_sources;
     const owner = tasks[sources[0].owner];
+    const recheck = roundsLeft < REVIEW_ROUNDS;
     enterPhase(context.report, "visual");
-    setStatus(`Visual review · ${AGENT_LABELS[owner.agent]} is checking the three Blender views…`);
+    setStatus(recheck
+      ? `Visual review · ${AGENT_LABELS[owner.agent]} is re-checking the corrected Blender views…`
+      : `Visual review · ${AGENT_LABELS[owner.agent]} is checking the three Blender views…`);
     const previewPath = await join(result.output_dir, "preview_sheet.png");
     if (operation.stopped) return "";
     const revision = await invoke<string | null>("critique_3d_render", {
@@ -785,7 +796,7 @@ function App() {
     if (operation.stopped) return "";
     if (revision === null) {
       context.report.visualReview = "passed";
-      return `${result.message} · Visual review passed`;
+      return `${result.message} · Visual review passed${recheck ? " after correction" : ""}`;
     }
 
     const fenceEnd = revision.indexOf("\n");
@@ -809,12 +820,17 @@ function App() {
     setAssetMeta(revised.asset_meta);
     context.report.visualReview = "corrected";
     context.report.assetMeta = revised.asset_meta;
-    return `${revised.message} · Rebuilt with the visual correction`;
+    if (roundsLeft > 1 && revised.asset_meta && revised.blender_sources.length) {
+      return critiqueAsset(context, revisedTasks, revised, operation, feedback, roundsLeft - 1);
+    }
+    return `${revised.message} · Rebuilt with the visual correction (not re-checked)`;
   }
 
-  async function reviewWebPage(context: RunContext, tasks: WorkerTask[], operation: Operation, feedback?: string) {
+  async function reviewWebPage(context: RunContext, tasks: WorkerTask[], operation: Operation, feedback?: string, recheck = false) {
     const reviewer = commander;
-    setStatus(`Web review · ${AGENT_LABELS[reviewer]} is checking the page in a browser…`);
+    setStatus(recheck
+      ? `Web review · ${AGENT_LABELS[reviewer]} is re-checking the corrected page…`
+      : `Web review · ${AGENT_LABELS[reviewer]} is checking the page in a browser…`);
     const request = (retryNote = "") => invoke<string>("review_web_ui", {
       runId: operation.id,
       agent: reviewer,
@@ -834,7 +850,7 @@ function App() {
   }
 
   async function runAutoDeploy(
-    context: RunContext, initialTasks: WorkerTask[], operation: Operation, feedback?: string, webReview = true,
+    context: RunContext, initialTasks: WorkerTask[], operation: Operation, feedback?: string, webReviewsLeft = REVIEW_ROUNDS,
   ): Promise<void> {
     let tasks = initialTasks;
     const { report } = context;
@@ -864,20 +880,22 @@ function App() {
               warn(context, `Visual review or rebuild incomplete. ${errorMessage(error)}`);
             }
           }
-        } else if (webReview && result.web_preview) {
-          // One browser review per run; the rebuild below goes through the usual verification and repair loop.
+        } else if (webReviewsLeft > 0 && result.web_preview) {
+          // A correction goes through the usual verification and repair loop, then the next round
+          // screenshots the corrected page, so a fix that breaks the layout is caught too.
           enterPhase(report, "visual");
+          const recheck = webReviewsLeft < REVIEW_ROUNDS;
           try {
-            const revised = await reviewWebPage(context, tasks, operation, feedback);
+            const revised = await reviewWebPage(context, tasks, operation, feedback, recheck);
             if (operation.stopped) return;
             if (revised) {
               report.webReview = "corrected";
               setWorkerTasks(revised);
               setStatus("Applying the web review corrections…");
-              return runAutoDeploy(context, revised, operation, feedback, false);
+              return runAutoDeploy(context, revised, operation, feedback, webReviewsLeft - 1);
             }
             report.webReview = "passed";
-            summary = `${summary} · Web review passed`;
+            summary = `${summary} · Web review passed${recheck ? " after correction" : ""}`;
           } catch (error) {
             if (!operation.stopped) {
               report.webReview = "failed";
@@ -1018,6 +1036,8 @@ function App() {
       context.reviewEffort = delegation?.reviewEffort;
       let tasks: WorkerTask[];
       if (!delegation && commanderSelfWork) {
+        // The commander wrote the code in its planning reply, so that time is implementation, not planning.
+        if (report.current) report.current.name = "execute";
         tasks = [{ id: 0, agent: commander, assignedRole: "Direct implementation", prompt: goal, output: plan, feedbackInput: "", dependsOn: [] }];
       } else {
         tasks = delegation?.tasks ?? [{ id: 0, agent: participants[0], assignedRole: "Implementation", prompt: goal, output: "", feedbackInput: "", dependsOn: [] }];
