@@ -825,3 +825,78 @@ body {
 .feedback-input:focus {
   border-color: var(--border-strong);
 }
+
+/* Benchmark */
+.benchmark { width: min(760px, calc(100% - 32px)); }
+
+.benchmark-actions { display: flex; gap: 8px; }
+
+.benchmark-note { margin: 8px 0 14px; }
+
+.benchmark-cases {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 6px 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  background: var(--bg-root);
+}
+
+.benchmark-cases:disabled { opacity: 0.6; }
+
+.benchmark-cases legend {
+  padding: 0 4px;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.benchmark-run {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 12px 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.benchmark-run span { min-width: 0; overflow-wrap: anywhere; }
+.benchmark-run .btn { flex-shrink: 0; }
+
+.benchmark-summary { margin-bottom: 8px; font-size: 12px; color: var(--text-secondary); }
+.benchmark-summary strong { color: var(--text-primary); }
+
+.benchmark-report table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.benchmark-report th {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+  font-weight: 500;
+  text-align: left;
+}
+
+.benchmark-report td {
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  vertical-align: top;
+}
+
+.benchmark-report td small {
+  display: block;
+  max-width: 260px;
+  margin-top: 2px;
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.benchmark-pass, .benchmark-report small.benchmark-pass { color: var(--accent-emerald); }
+.benchmark-fail, .benchmark-report small.benchmark-fail { color: var(--accent-rose); }

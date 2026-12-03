@@ -73,6 +73,24 @@ interface DeployResult {
   blender_sources: { path: string; contents: string; owner: number }[];
   applied_files: Record<string, string>;
   web_preview: boolean;
+  tests: string[];
+}
+
+type ReviewOutcome = "passed" | "corrected" | "failed" | "skipped";
+
+/** What happened during one run, collected for the benchmark. */
+interface RunReport {
+  phases: Record<string, number>;
+  current?: { name: string; start: number };
+  repairs: number;
+  testSuites: number;
+  webReview: ReviewOutcome;
+  visualReview: ReviewOutcome;
+  warnings: string[];
+  assetMeta: AssetMeta | null;
+  outputDir: string;
+  outcome: "done" | "failed" | "stopped";
+  error?: string;
 }
 
 interface RunContext {
@@ -80,6 +98,154 @@ interface RunContext {
   workspaceDir: string | null;
   appliedFiles: Record<string, string>;
   reviewEffort?: ReasoningEffort;
+  report: RunReport;
+  /** Benchmark runs leave the finished project closed instead of opening it. */
+  quiet?: boolean;
+}
+
+function newRunReport(): RunReport {
+  return {
+    phases: {}, repairs: 0, testSuites: 0, webReview: "skipped", visualReview: "skipped",
+    warnings: [], assetMeta: null, outputDir: "", outcome: "failed",
+  };
+}
+
+/** Closes the current phase's timer and starts the next one; null only closes it. */
+function enterPhase(report: RunReport, name: string | null) {
+  const now = performance.now();
+  if (report.current) {
+    const { name: previous, start } = report.current;
+    report.phases[previous] = (report.phases[previous] ?? 0) + (now - start) / 1000;
+  }
+  report.current = name ? { name, start: now } : undefined;
+}
+
+interface BenchmarkCase {
+  id: string;
+  title: string;
+  prompt: string;
+  expect: { tests?: boolean; web?: boolean; mode?: "asset" | "scene"; eevee?: boolean };
+}
+
+interface BenchmarkResult {
+  caseId: string;
+  title: string;
+  passed: boolean;
+  failures: string[];
+  seconds: number;
+  phases: Record<string, number>;
+  outcome: RunReport["outcome"];
+  testSuites: number;
+  webReview: ReviewOutcome;
+  visualReview: ReviewOutcome;
+  repairs: number;
+  warnings: string[];
+  triangles: number | null;
+  outputDir: string;
+  error?: string;
+}
+
+interface BenchmarkReport {
+  id: string;
+  startedAt: string;
+  finished: boolean;
+  settings: {
+    commander: AgentType;
+    workers: AgentType[];
+    commanderSelfWork: boolean;
+    crossReview: boolean;
+    providers: AllProviderSettings;
+  };
+  results: BenchmarkResult[];
+}
+
+const BENCHMARK_CASES: BenchmarkCase[] = [
+  {
+    id: "static-budget",
+    title: "Static web · Budget tracker",
+    prompt: "Build a personal budget tracker as a static web page with plain HTML, CSS, and JavaScript, with no build step and no dependencies. " +
+      "Users add income and expense entries with an amount, category, and date, see the running balance and a per-category breakdown, " +
+      "delete entries, and keep their data in localStorage. Use a clean, responsive layout.",
+    expect: { web: true },
+  },
+  {
+    id: "react-kanban",
+    title: "React + TS · Kanban board",
+    prompt: "Build a Kanban board web app with Vite, React, and TypeScript. It has To Do, In Progress, and Done columns; users add, edit, " +
+      "and delete cards, move cards between columns, and the board persists in localStorage. Keep the board logic in pure functions " +
+      "and cover it with Vitest tests that run with npm test.",
+    expect: { tests: true, web: true },
+  },
+  {
+    id: "node-api",
+    title: "Node server · Notes API",
+    prompt: "Build a small notes REST API with Node.js using only the built-in http module and no dependencies. It supports listing, creating, " +
+      "reading, updating, and deleting notes as JSON, validates input with clear 400 errors, returns 404 for unknown notes, and keeps notes in memory. " +
+      "Export the server factory and cover every route with node:test tests that run with npm test.",
+    expect: { tests: true },
+  },
+  {
+    id: "blender-turret",
+    title: "Blender asset · Sci-fi turret",
+    prompt: "Create a low-poly sci-fi gun turret game asset in Blender Python: a sturdy rotating base, an armored head with twin barrels, " +
+      "vents and panel details, and simple materials in gunmetal and orange accents. It is a single game asset, so do not add a camera or lights.",
+    expect: { mode: "asset" },
+  },
+  {
+    id: "blender-cabin",
+    title: "Blender scene · Lakeside cabin",
+    prompt: "Create a cinematic Blender scene of a small wooden cabin beside a calm lake at dusk: the cabin with a porch and a chimney, " +
+      "a wooden dock, pine trees, rocks along the shore, water, warm light from the windows, and a dusk sky. " +
+      "Add a hero camera that frames the cabin across the water.",
+    expect: { mode: "scene", eevee: true },
+  },
+];
+
+function reviewedOk(outcome: ReviewOutcome) {
+  return outcome === "passed" || outcome === "corrected";
+}
+
+/** Lists the pass rules a run missed; an empty list means the case passed. */
+function gradeBenchmark(test: BenchmarkCase, report: RunReport): string[] {
+  if (report.outcome === "stopped") return ["Stopped"];
+  if (report.outcome !== "done") return [`Failed · ${report.error ?? "verification did not pass"}`];
+  const failures: string[] = [];
+  const { expect } = test;
+  if (report.warnings.length) failures.push(`${report.warnings.length} warning(s)`);
+  if (expect.tests && report.testSuites === 0) failures.push("No test suite ran");
+  if (expect.web && !reviewedOk(report.webReview)) failures.push(`Web review ${report.webReview}`);
+  if (expect.mode) {
+    const mode = report.assetMeta?.mode;
+    if (mode !== expect.mode) failures.push(`Expected ${expect.mode} mode, got ${mode ?? "no Blender output"}`);
+    if (!reviewedOk(report.visualReview)) failures.push(`Visual review ${report.visualReview}`);
+  }
+  if (expect.eevee && report.assetMeta?.hero_render !== "eevee") failures.push("No EEVEE hero render");
+  return failures;
+}
+
+function benchmarkResult(test: BenchmarkCase, report: RunReport, seconds: number): BenchmarkResult {
+  const failures = gradeBenchmark(test, report);
+  return {
+    caseId: test.id,
+    title: test.title,
+    passed: failures.length === 0,
+    failures,
+    seconds: Math.round(seconds),
+    phases: Object.fromEntries(Object.entries(report.phases).map(([name, value]) => [name, Math.round(value)])),
+    outcome: report.outcome,
+    testSuites: report.testSuites,
+    webReview: report.webReview,
+    visualReview: report.visualReview,
+    repairs: report.repairs,
+    warnings: report.warnings,
+    triangles: report.assetMeta?.triangle_count ?? null,
+    outputDir: report.outputDir,
+    error: report.error?.slice(0, 600),
+  };
+}
+
+function signedDuration(seconds: number) {
+  return `${seconds > 0 ? "+" : "−"}${formatDuration(Math.abs(seconds))}`;
 }
 
 interface Operation {
@@ -371,6 +537,15 @@ function App() {
   const [isRunning, setIsRunning] = useState(false);
   const [totalSeconds, setTotalSeconds] = useState<number | null>(null);
   const [copiedAgent, setCopiedAgent] = useState<number | null>(null);
+  const benchmarkDialog = useRef<HTMLDialogElement>(null);
+  const [benchmarkSelection, setBenchmarkSelection] = useState<Record<string, boolean>>(
+    () => Object.fromEntries(BENCHMARK_CASES.map(({ id }) => [id, true])),
+  );
+  const [benchmarking, setBenchmarking] = useState(false);
+  const [benchmarkCurrent, setBenchmarkCurrent] = useState<string | null>(null);
+  const [benchmarkRun, setBenchmarkRun] = useState<BenchmarkReport | null>(null);
+  const [benchmarkHistory, setBenchmarkHistory] = useState<BenchmarkReport[]>([]);
+  const benchmarkStopped = useRef(false);
 
   const activeOperation = useRef<Operation | null>(null);
   const lastContext = useRef<RunContext | null>(null);
@@ -426,12 +601,8 @@ function App() {
     }
   }
 
-  async function handleOpenOutput() {
-    try {
-      await invoke("open_folder_in_explorer", { folderPath: outputDir });
-    } catch (error) {
-      setStatus(errorMessage(error));
-    }
+  function handleOpenOutput() {
+    void openFolder(outputDir);
   }
 
   useEffect(() => {
@@ -566,6 +737,11 @@ function App() {
     }
   }
 
+  function warn(context: RunContext, message: string) {
+    context.report.warnings.push(message);
+    setReviewWarnings((warnings) => [...warnings, message]);
+  }
+
   function showError(error: unknown) {
     const message = errorMessage(error);
     setStepStage("error");
@@ -590,6 +766,7 @@ function App() {
   ) {
     const sources = result.blender_sources;
     const owner = tasks[sources[0].owner];
+    enterPhase(context.report, "visual");
     setStatus(`Visual review · ${AGENT_LABELS[owner.agent]} is checking the three Blender views…`);
     const previewPath = await join(result.output_dir, "preview_sheet.png");
     if (operation.stopped) return "";
@@ -606,7 +783,10 @@ function App() {
       bpyCode: sources.map(({ path, contents }) => `# file: ${path}\n${contents}`).join("\n\n"),
     });
     if (operation.stopped) return "";
-    if (revision === null) return `${result.message} · Visual review passed`;
+    if (revision === null) {
+      context.report.visualReview = "passed";
+      return `${result.message} · Visual review passed`;
+    }
 
     const fenceEnd = revision.indexOf("\n");
     const body = revision.slice(fenceEnd + 1).trimStart();
@@ -627,6 +807,8 @@ function App() {
     setWorkerTasks(revisedTasks);
     setDeployArtifacts(revised.artifacts);
     setAssetMeta(revised.asset_meta);
+    context.report.visualReview = "corrected";
+    context.report.assetMeta = revised.asset_meta;
     return `${revised.message} · Rebuilt with the visual correction`;
   }
 
@@ -655,49 +837,61 @@ function App() {
     context: RunContext, initialTasks: WorkerTask[], operation: Operation, feedback?: string, webReview = true,
   ): Promise<void> {
     let tasks = initialTasks;
+    const { report } = context;
     for (let attempt = 0; attempt <= MAX_RETRIES && !operation.stopped; attempt += 1) {
+      enterPhase(report, "verify");
       setStepStage("deploying");
       setDeployErrorLog(null);
       setStatus(attempt === 0 ? "Writing files and verifying the workspace…" : `Verifying repair ${attempt}/${MAX_RETRIES}…`);
       const result = await deploy(operation, context, tasks);
       context.appliedFiles = result.applied_files;
 
-      if (result.output_dir) context.workspaceDir = result.output_dir;
+      if (result.output_dir) context.workspaceDir = report.outputDir = result.output_dir;
+      report.assetMeta = result.asset_meta;
       if (operation.stopped) return;
       if (result.output_dir) setOutputDir(result.output_dir);
       setDeployArtifacts(result.artifacts);
       setAssetMeta(result.asset_meta);
       if (result.success) {
         let summary = result.message;
+        report.testSuites = result.tests.length;
         if (result.asset_meta && result.blender_sources.length) {
           try {
             summary = await critiqueAsset(context, tasks, result, operation, feedback);
           } catch (error) {
             if (!operation.stopped) {
-              setReviewWarnings((warnings) => [...warnings, `Visual review or rebuild incomplete. ${errorMessage(error)}`]);
+              report.visualReview = "failed";
+              warn(context, `Visual review or rebuild incomplete. ${errorMessage(error)}`);
             }
           }
         } else if (webReview && result.web_preview) {
           // One browser review per run; the rebuild below goes through the usual verification and repair loop.
+          enterPhase(report, "visual");
           try {
             const revised = await reviewWebPage(context, tasks, operation, feedback);
             if (operation.stopped) return;
             if (revised) {
+              report.webReview = "corrected";
               setWorkerTasks(revised);
               setStatus("Applying the web review corrections…");
               return runAutoDeploy(context, revised, operation, feedback, false);
             }
+            report.webReview = "passed";
             summary = `${summary} · Web review passed`;
           } catch (error) {
             if (!operation.stopped) {
-              setReviewWarnings((warnings) => [...warnings, `Web review incomplete. ${errorMessage(error)}`]);
+              report.webReview = "failed";
+              warn(context, `Web review incomplete. ${errorMessage(error)}`);
             }
           }
         }
         if (operation.stopped) return;
-        void invoke("open_deployed_workspace", {
-          workspaceDir: result.output_dir, blender: result.asset_meta !== null,
-        }).catch(() => {});
+        if (!context.quiet) {
+          void invoke("open_deployed_workspace", {
+            workspaceDir: result.output_dir, blender: result.asset_meta !== null,
+          }).catch(() => {});
+        }
+        report.outcome = "done";
         setStepStage("done");
         setStatus(summary);
         return;
@@ -706,11 +900,15 @@ function App() {
       const repairIndex = result.failed_output_index ?? tasks.findIndex((task) => task.agent === result.failed_agent);
       const task = tasks[repairIndex];
       if (!task || !result.error_log || attempt === MAX_RETRIES) {
+        report.outcome = "failed";
+        report.error = [result.message, result.failed_file, result.error_log].filter(Boolean).join(" · ");
         showError(result.error_log || result.message);
         setStatus(result.message);
         return;
       }
 
+      report.repairs += 1;
+      enterPhase(report, "repair");
       setStepStage("coding");
       setStatus(`Repair ${attempt + 1}/${MAX_RETRIES} · ${AGENT_LABELS[task.agent]} is addressing verification errors…`);
       const requestRepair = (retryNote = "") => requestAgent(
@@ -757,9 +955,7 @@ function App() {
       const reviewed = await mergeCorrections([...tasks, reviewTask], reply, tasks.length);
       return reviewed.filter((task) => task.id !== reviewTask.id || task.output.trim());
     } catch (error) {
-      if (!operation.stopped) {
-        setReviewWarnings((warnings) => [...warnings, `Cross-review incomplete. ${errorMessage(error)}`]);
-      }
+      if (!operation.stopped) warn(context, `Cross-review incomplete. ${errorMessage(error)}`);
       return tasks;
     }
   }
@@ -775,10 +971,16 @@ function App() {
       setStatus("Select at least one agent to implement the task.");
       return;
     }
+    await runMission(goal, workspacePath.trim() || null);
+  }
 
-    const context: RunContext = { mission: goal, workspaceDir: workspacePath.trim() || null, appliedFiles: {} };
+  /** Plans, builds, verifies, and reviews one mission, and reports what happened. */
+  async function runMission(goal: string, workspaceDir: string | null, quiet = false): Promise<RunReport> {
+    const report = newRunReport();
+    const context: RunContext = { mission: goal, workspaceDir, appliedFiles: {}, report, quiet };
     lastContext.current = context;
     const operation = startOperation("planning");
+    enterPhase(report, "plan");
     setCommanderPlanLog(`${AGENT_LABELS[commander]} is planning the task…`);
     setWorkerTasks([]);
     setDeployArtifacts([]);
@@ -787,7 +989,7 @@ function App() {
     setStatus(`Plan · ${AGENT_LABELS[commander]} is preparing the task…`);
     try {
       await operation.registered;
-      if (operation.stopped) return;
+      if (operation.stopped) return report;
       const instructions = [
         "You are the architecture commander. Choose a direct implementation for a simple task or delegate a multi-file or mixed-stack task.",
         commanderSelfWork ? "" : "The commander is excluded from implementation. Always delegate.",
@@ -809,7 +1011,7 @@ function App() {
         "Balance parallel tasks by expected completion time, accounting for the selected models and requested effort. Treat Gemini as the usual fast choice for large output and start Claude with a smaller, clearly bounded task. Give the largest or most complex task to the fastest suitable agent.",
       ].filter(Boolean).join("\n");
       const plan = await requestAgent(operation, commander, instructions, goal, context.workspaceDir, null, "medium");
-      if (operation.stopped) return;
+      if (operation.stopped) return report;
       setCommanderPlanLog(plan);
 
       const delegation = parseDelegation(plan, participants, goal);
@@ -819,6 +1021,7 @@ function App() {
         tasks = [{ id: 0, agent: commander, assignedRole: "Direct implementation", prompt: goal, output: plan, feedbackInput: "", dependsOn: [] }];
       } else {
         tasks = delegation?.tasks ?? [{ id: 0, agent: participants[0], assignedRole: "Implementation", prompt: goal, output: "", feedbackInput: "", dependsOn: [] }];
+        enterPhase(report, "execute");
         setStepStage("coding");
         setWorkerTasks(tasks);
         tasks = await executeTasks(
@@ -842,16 +1045,100 @@ function App() {
             }
           },
         );
-        if (operation.stopped) return;
-        if (crossReview && canCrossReview) tasks = await reviewTasks(context, tasks, plan, operation);
+        if (operation.stopped) return report;
+        if (crossReview && canCrossReview) {
+          enterPhase(report, "review");
+          tasks = await reviewTasks(context, tasks, plan, operation);
+        }
       }
-      if (operation.stopped) return;
+      if (operation.stopped) return report;
       setWorkerTasks(tasks);
       await runAutoDeploy(context, tasks, operation);
     } catch (error) {
-      if (!operation.stopped) showError(error);
+      if (!operation.stopped) {
+        report.outcome = "failed";
+        report.error = errorMessage(error);
+        showError(error);
+      }
     } finally {
+      if (operation.stopped) report.outcome = "stopped";
+      enterPhase(report, null);
       finishOperation(operation);
+    }
+    return report;
+  }
+
+  async function loadBenchmarkHistory() {
+    try {
+      const reports = await invoke<BenchmarkReport[]>("list_benchmark_reports", { limit: 10 });
+      setBenchmarkHistory(reports.filter((item) => typeof item?.id === "string" && Array.isArray(item.results)));
+    } catch (error) {
+      setStatus(errorMessage(error));
+    }
+  }
+
+  function openBenchmark() {
+    setFastMenuOpen(false);
+    void loadBenchmarkHistory();
+    benchmarkDialog.current?.showModal();
+  }
+
+  async function saveBenchmark(report: BenchmarkReport) {
+    try {
+      await invoke("save_benchmark_report", { report });
+    } catch (error) {
+      setStatus(`Benchmark report not saved · ${errorMessage(error)}`);
+    }
+  }
+
+  /** Runs the selected cases one after another in fresh workspaces and saves a report after each one. */
+  async function runBenchmark() {
+    if (activeOperation.current || benchmarking || connectingAgent || pickingWorkspace) return;
+    const cases = BENCHMARK_CASES.filter(({ id }) => benchmarkSelection[id]);
+    if (cases.length === 0) return;
+    if (participants.length === 0) {
+      setStatus("Select at least one agent to implement the task.");
+      return;
+    }
+    const startedAt = new Date();
+    const report: BenchmarkReport = {
+      id: `bench-${startedAt.toISOString().replace(/[:.]/g, "-")}`,
+      startedAt: startedAt.toISOString(),
+      finished: false,
+      settings: { commander, workers: participants, commanderSelfWork, crossReview: crossReview && canCrossReview, providers },
+      results: [],
+    };
+    benchmarkStopped.current = false;
+    setBenchmarking(true);
+    setBenchmarkRun(report);
+    try {
+      for (const test of cases) {
+        if (benchmarkStopped.current) break;
+        setBenchmarkCurrent(test.id);
+        setMission(test.prompt);
+        const started = performance.now();
+        const run = await runMission(test.prompt, null, true);
+        report.results = [...report.results, benchmarkResult(test, run, (performance.now() - started) / 1000)];
+        setBenchmarkRun({ ...report });
+        await saveBenchmark(report);
+      }
+      report.finished = !benchmarkStopped.current;
+      setBenchmarkRun({ ...report });
+      await saveBenchmark(report);
+      const passed = report.results.filter((result) => result.passed).length;
+      setStatus(`Benchmark ${report.finished ? "finished" : "stopped"} · ${passed}/${report.results.length} passed`);
+    } finally {
+      setBenchmarkCurrent(null);
+      setBenchmarking(false);
+      void loadBenchmarkHistory();
+    }
+  }
+
+  async function openFolder(folderPath: string) {
+    try {
+      await invoke("open_folder_in_explorer", { folderPath });
+    } catch (error) {
+      setStatus(errorMessage(error));
     }
   }
 
@@ -862,6 +1149,8 @@ function App() {
     const context = lastContext.current;
     if (!task || !task.feedbackInput.trim() || !context) return;
 
+    context.report = newRunReport();
+    context.quiet = false;
     const operation = startOperation("coding");
     setStatus(`Refine · ${AGENT_LABELS[task.agent]} is applying your feedback…`);
     try {
@@ -885,6 +1174,7 @@ function App() {
   }
 
   function handleStop() {
+    benchmarkStopped.current = true;
     const operation = activeOperation.current;
     if (!operation) return;
     operation.stopped = true;
@@ -1051,6 +1341,9 @@ function App() {
           <button type="button" className="btn model-settings-trigger" aria-haspopup="dialog" onClick={openModelSettings}>
             Models
           </button>
+          <button type="button" className="btn model-settings-trigger" aria-haspopup="dialog" onClick={openBenchmark}>
+            {benchmarking ? "Benchmark · running" : "Benchmark"}
+          </button>
           <span className={`step-badge ${stepStage === "planning" ? "active" : ["coding", "deploying", "done", "error"].includes(stepStage) ? "done" : ""}`}>
             01 · Plan
           </span>
@@ -1141,6 +1434,105 @@ function App() {
           </div>
         </fieldset>
         {isRunning && <p className="model-setting-note">Settings can be edited after the run ends.</p>}
+      </dialog>
+
+      <dialog className="model-settings benchmark" ref={benchmarkDialog} aria-labelledby="benchmark-title">
+        <div className="model-settings-header">
+          <h2 id="benchmark-title">Benchmark</h2>
+          <div className="benchmark-actions">
+            <button type="button" className="btn" onClick={() => void invoke("open_benchmark_folder").catch((error) => setStatus(errorMessage(error)))}>
+              Reports folder
+            </button>
+            <form method="dialog"><button className="btn" value="close">Done</button></form>
+          </div>
+        </div>
+        <p className="model-setting-note benchmark-note">
+          Runs each case in a new workspace with the current commander, workers, and models, then checks it against its pass rules.
+        </p>
+        <fieldset className="benchmark-cases" disabled={isRunning}>
+          <legend>Cases</legend>
+          {BENCHMARK_CASES.map((test) => (
+            <label key={test.id} className="checkbox-label" title={test.prompt}>
+              <input type="checkbox" checked={benchmarkSelection[test.id] ?? false}
+                onChange={(event) => setBenchmarkSelection((current) => ({ ...current, [test.id]: event.target.checked }))} />
+              {test.title}
+            </label>
+          ))}
+        </fieldset>
+        <div className="benchmark-run">
+          {benchmarking ? (
+            <>
+              <span role="status">
+                Running {BENCHMARK_CASES.find(({ id }) => id === benchmarkCurrent)?.title ?? "…"} · {status}
+              </span>
+              <button type="button" className="btn" onClick={handleStop}>Stop</button>
+            </>
+          ) : (
+            <>
+              <span>{participants.length === 0 ? "Select at least one worker first." : `Commander ${AGENT_LABELS[commander]} · Workers ${participants.map((agent) => AGENT_LABELS[agent]).join(", ")}`}</span>
+              <button type="button" className="btn btn-primary" onClick={() => void runBenchmark()}
+                disabled={isRunning || participants.length === 0 || !BENCHMARK_CASES.some(({ id }) => benchmarkSelection[id])}>
+                Run benchmark
+              </button>
+            </>
+          )}
+        </div>
+        {(() => {
+          const shown = benchmarkRun ?? benchmarkHistory[0];
+          if (!shown) return <p className="model-setting-note">No benchmark has run yet.</p>;
+          const previous = benchmarkHistory.find((item) => item.id < shown.id);
+          const passed = shown.results.filter((result) => result.passed).length;
+          const total = shown.results.reduce((sum, result) => sum + result.seconds, 0);
+          const previousPassed = previous?.results.filter((result) => result.passed).length;
+          return (
+            <div className="benchmark-report">
+              <p className="benchmark-summary">
+                <strong>{passed}/{shown.results.length} passed</strong> · {formatDuration(total)}
+                {" · "}{new Date(shown.startedAt).toLocaleString()}{shown.finished ? "" : benchmarking && shown === benchmarkRun ? " · in progress" : " · incomplete"}
+                {previous && <span> · previous {previousPassed}/{previous.results.length}</span>}
+              </p>
+              {shown.results.length > 0 && (
+                <table>
+                  <thead>
+                    <tr><th>Case</th><th>Result</th><th>Time</th><th>Tests</th><th>Review</th><th>Repairs</th><th /></tr>
+                  </thead>
+                  <tbody>
+                    {shown.results.map((result) => {
+                      const before = previous?.results.find(({ caseId }) => caseId === result.caseId);
+                      const review = result.webReview !== "skipped" ? result.webReview : result.visualReview;
+                      return (
+                        <tr key={result.caseId}>
+                          <td>{result.title}</td>
+                          <td className={result.passed ? "benchmark-pass" : "benchmark-fail"} title={result.failures.join("\n") || undefined}>
+                            {result.passed ? "Pass" : "Fail"}
+                            {before && before.passed !== result.passed && <small>{before.passed ? "was Pass" : "was Fail"}</small>}
+                            {!result.passed && <small>{result.failures[0]}</small>}
+                          </td>
+                          <td>
+                            {formatDuration(result.seconds)}
+                            {before && before.seconds !== result.seconds && (
+                              <small className={result.seconds < before.seconds ? "benchmark-pass" : "benchmark-fail"}>
+                                {signedDuration(result.seconds - before.seconds)}
+                              </small>
+                            )}
+                          </td>
+                          <td>{result.testSuites || "—"}</td>
+                          <td>{review === "skipped" ? "—" : review}</td>
+                          <td>{result.repairs}</td>
+                          <td>
+                            {result.outputDir && (
+                              <button type="button" className="model-setting-retry" onClick={() => void openFolder(result.outputDir)}>Open</button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          );
+        })()}
       </dialog>
 
       <div className="feedback-bar">

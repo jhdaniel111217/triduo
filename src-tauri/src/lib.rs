@@ -157,6 +157,8 @@ pub struct DeployResult {
     pub applied_files: HashMap<String, String>,
     /// Whether the workspace holds a web page Triduo can open and screenshot for review.
     pub web_preview: bool,
+    /// Test suites that ran and passed during verification.
+    pub tests: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -181,6 +183,7 @@ impl DeployResult {
             blender_sources: Vec::new(),
             applied_files: HashMap::new(),
             web_preview: false,
+            tests: Vec::new(),
         }
     }
 
@@ -2651,6 +2654,7 @@ fn deploy_to_workspace(
     if !checks.tests.is_empty() {
         summary.push(format!("{} test suite(s) passed", checks.tests.len()));
     }
+    result.tests = checks.tests;
     if let Some(metadata) = &result.asset_meta {
         summary.push(format!(
             "Exported GLB and FBX with {} triangles",
@@ -2921,6 +2925,50 @@ async fn setup_cli_agent(app: tauri::AppHandle, agent: String) -> Result<String,
 #[tauri::command]
 fn cancel_claude_sign_in(login: tauri::State<'_, ClaudeLogin>) -> Result<(), String> {
     login.cancel()
+}
+
+const BENCHMARK_DIR: &str = "benchmarks";
+
+fn benchmark_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_local_data_dir().map_err(|err| err.to_string())?.join(BENCHMARK_DIR);
+    fs::create_dir_all(&dir).map_err(|err| format!("Cannot create the benchmark folder: {err}"))?;
+    Ok(dir)
+}
+
+/// Saves one benchmark report as JSON and returns its path.
+#[tauri::command]
+fn save_benchmark_report(app: tauri::AppHandle, report: Value) -> Result<String, String> {
+    let id = report["id"].as_str().unwrap_or_default();
+    if id.is_empty() || id.len() > 64 || !id.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')) {
+        return Err("The benchmark report needs a simple id.".into());
+    }
+    let path = benchmark_dir(&app)?.join(format!("{id}.json"));
+    let json = serde_json::to_vec_pretty(&report).map_err(|err| err.to_string())?;
+    fs::write(&path, json).map_err(|err| format!("Cannot save the benchmark report: {err}"))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// Returns saved benchmark reports, newest first.
+#[tauri::command]
+fn list_benchmark_reports(app: tauri::AppHandle, limit: Option<usize>) -> Result<Vec<Value>, String> {
+    let mut paths: Vec<_> = fs::read_dir(benchmark_dir(&app)?)
+        .map_err(|err| err.to_string())?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    paths.sort();
+    paths.reverse();
+    Ok(paths
+        .into_iter()
+        .filter_map(|path| serde_json::from_slice(&fs::read(path).ok()?).ok())
+        .take(limit.unwrap_or(20))
+        .collect())
+}
+
+#[tauri::command]
+fn open_benchmark_folder(app: tauri::AppHandle) -> Result<String, String> {
+    open_folder_in_explorer(benchmark_dir(&app)?.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -3308,6 +3356,9 @@ pub fn run() {
             auto_deploy_outputs,
             critique_3d_render,
             review_web_ui,
+            save_benchmark_report,
+            list_benchmark_reports,
+            open_benchmark_folder,
             open_deployed_workspace,
             setup_cli_agent,
             cancel_claude_sign_in,
