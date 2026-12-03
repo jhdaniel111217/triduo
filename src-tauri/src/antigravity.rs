@@ -1,3 +1,5 @@
+use super::model_settings::{supported_effort, ModelCatalog, ModelChoice, ModelSettings};
+use super::{RunCancellation, CANCEL_POLL_INTERVAL, RUN_STOPPED};
 use serde_json::{json, Value};
 use std::env;
 use std::fs;
@@ -12,6 +14,7 @@ use std::os::windows::process::CommandExt;
 
 const SERVER_VERSION: &str = "1.5.2";
 const SERVER_EXE: &str = "agy_acp_server.exe";
+const SESSION_MARKER: &str = "gemini-session-confirmed";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -22,15 +25,37 @@ const SIGN_IN_REQUIRED: &str = "상단 GEMINI 버튼을 눌러 Google 계정으�
 pub struct GoogleConnection(Mutex<Option<Connection>>);
 
 impl GoogleConnection {
-    pub fn check_saved_session(&self, data_dir: &Path) -> bool {
-        self.with_connection(data_dir, false, |connection| {
+    pub fn was_connected(data_dir: &Path) -> bool {
+        data_dir.join(SESSION_MARKER).is_file()
+            && data_dir.join("antigravity").join(SERVER_VERSION).join(SERVER_EXE).is_file()
+    }
+
+    fn record_session_status<T>(data_dir: &Path, result: &Result<T, String>) {
+        let marker = data_dir.join(SESSION_MARKER);
+        match result {
+            Ok(_) => {
+                let _ = fs::write(marker, b"confirmed\n");
+            }
+            Err(error) if Self::requires_sign_in(error) => {
+                let _ = fs::remove_file(marker);
+            }
+            Err(_) => {}
+        }
+    }
+
+    pub fn check_saved_session(&self, data_dir: &Path) -> Result<(), String> {
+        let check = || self.with_connection(data_dir, false, None, |connection| {
             if connection.first_session.is_none() {
-                connection.first_session =
-                    Some(connection.new_session().map_err(RpcError::message)?);
+                connection.first_session = Some(connection.new_session(None).map_err(RpcError::message)?);
             }
             Ok(())
-        })
-        .is_ok()
+        });
+        let result = match check() {
+            Err(error) if !Self::requires_sign_in(&error) => check(),
+            result => result,
+        };
+        Self::record_session_status(data_dir, &result);
+        result
     }
 
     pub fn requires_sign_in(error: &str) -> bool {
@@ -38,25 +63,43 @@ impl GoogleConnection {
     }
 
     pub fn connect(&self, data_dir: &Path, on_login: impl FnOnce()) -> Result<(), String> {
-        self.with_connection(data_dir, true, |connection| {
-            match connection.new_session() {
+        let result = self.with_connection(data_dir, true, None, |connection| {
+            match connection.new_session(None) {
                 Ok(session) => connection.first_session = Some(session),
                 Err(error) if error.is_auth_required() => {
                     on_login();
                     connection.sign_in()?;
                     connection.first_session =
-                        Some(connection.new_session().map_err(RpcError::message)?);
+                        Some(connection.new_session(None).map_err(RpcError::message)?);
                 }
                 Err(error) => return Err(error.message()),
             }
             Ok(())
+        });
+        Self::record_session_status(data_dir, &result);
+        result
+    }
+
+    pub fn models(&self, data_dir: &Path, model: Option<&str>) -> Result<ModelCatalog, String> {
+        self.with_connection(data_dir, false, None, |connection| {
+            let session = connection.prepare_session(model, None)?;
+            let catalog = ModelCatalog {
+                models: session.model_choices(),
+                fast_available: session.fast_choice().is_some(),
+            };
+            connection.first_session = Some(session);
+            Ok(catalog)
         })
     }
 
-    pub fn prompt(&self, data_dir: &Path, text: &str) -> Result<String, String> {
-        self.with_connection(data_dir, false, |connection| {
-            connection.prompt(vec![json!({"type": "text", "text": text})])
-        })
+    pub fn prompt(
+        &self, data_dir: &Path, text: &str, settings: &ModelSettings, cancellation: &RunCancellation,
+    ) -> Result<String, String> {
+        let result = self.with_connection(data_dir, false, Some(cancellation), |connection| {
+            connection.prompt(vec![json!({"type": "text", "text": text})], settings, cancellation)
+        });
+        Self::record_session_status(data_dir, &result);
+        result
     }
 
     pub fn prompt_with_image(
@@ -64,12 +107,14 @@ impl GoogleConnection {
         data_dir: &Path,
         text: &str,
         image_base64: &str,
+        settings: &ModelSettings,
+        cancellation: &RunCancellation,
     ) -> Result<String, String> {
-        self.with_connection(data_dir, false, |connection| {
+        self.with_connection(data_dir, false, Some(cancellation), |connection| {
             connection.prompt(vec![
                 json!({"type": "text", "text": text}),
                 json!({"type": "image", "mimeType": "image/png", "data": image_base64}),
-            ])
+            ], settings, cancellation)
         })
     }
 
@@ -77,12 +122,16 @@ impl GoogleConnection {
         &self,
         data_dir: &Path,
         allow_install: bool,
+        cancellation: Option<&RunCancellation>,
         run: impl FnOnce(&mut Connection) -> Result<T, String>,
     ) -> Result<T, String> {
         let mut slot = self
             .0
             .lock()
             .map_err(|_| "Gemini 연결 상태를 읽을 수 없습니다.".to_string())?;
+        if let Some(cancellation) = cancellation {
+            cancellation.check()?;
+        }
         if slot
             .as_mut()
             .is_some_and(|connection| !matches!(connection.child.try_wait(), Ok(None)))
@@ -98,7 +147,7 @@ impl GoogleConnection {
                 }
                 install_server(&install_dir)?;
             }
-            *slot = Some(Connection::start(&exe)?);
+            *slot = Some(Connection::start(&exe, cancellation)?);
         }
         let result = run(slot.as_mut().expect("connection was initialized"));
         if result.is_err() {
@@ -189,7 +238,68 @@ struct Connection {
     output: mpsc::Receiver<Value>,
     next_id: u64,
     auth_methods: Vec<Value>,
-    first_session: Option<String>,
+    first_session: Option<Session>,
+}
+
+struct Session {
+    id: String,
+    config: Value,
+    legacy_models: Value,
+    selected_model: Option<String>,
+}
+
+impl Session {
+    fn model_option(&self) -> Option<&Value> {
+        self.option("model").filter(|option| option_values(option).any(|value| value["value"].is_string()))
+    }
+
+    fn legacy_model_choices(&self) -> impl Iterator<Item = &Value> {
+        self.legacy_models["availableModels"].as_array().into_iter().flatten()
+    }
+
+    fn model_choices(&self) -> Vec<ModelChoice> {
+        let choices = |value: &Value, key: &str| {
+            let id = value[key].as_str()?;
+            Some(ModelChoice::new(id, value["name"].as_str().unwrap_or(id)))
+        };
+        if let Some(option) = self.model_option() {
+            option_values(option).filter_map(|value| choices(value, "value")).collect()
+        } else {
+            self.legacy_model_choices().filter_map(|value| choices(value, "modelId")).collect()
+        }
+    }
+
+    fn fast_choice(&self) -> Option<(&Value, Value)> {
+        for option in self.config.as_array()?.iter().filter(|option| {
+            option["category"] == "speed" || option["id"] == "speed" || option["id"] == "fast_mode"
+        }) {
+            if option["type"] == "boolean" {
+                return Some((option, Value::Bool(true)));
+            }
+            if option["type"] == "select" {
+                if let Some(value) = option_values(option).find(|choice| {
+                    choice["value"].is_string() && (choice["value"].as_str().is_some_and(|value| value.eq_ignore_ascii_case("fast"))
+                        || choice["name"].as_str().is_some_and(|name| name.trim().eq_ignore_ascii_case("fast")))
+                }) {
+                    return Some((option, value["value"].clone()));
+                }
+            }
+        }
+        None
+    }
+
+    fn option(&self, category: &str) -> Option<&Value> {
+        self.config.as_array()?.iter().find(|option| {
+            option["type"] == "select" && (option["category"] == category || option["id"] == category
+                || (category == "thought_level" && option["id"] == "thinking_level"))
+        })
+    }
+}
+
+fn option_values(option: &Value) -> impl Iterator<Item = &Value> {
+    option["options"].as_array().into_iter().flatten().flat_map(|value| {
+        value["options"].as_array().map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(value))
+    })
 }
 
 enum RpcError {
@@ -215,7 +325,7 @@ impl RpcError {
 }
 
 impl Connection {
-    fn start(exe: &Path) -> Result<Self, String> {
+    fn start(exe: &Path, cancellation: Option<&RunCancellation>) -> Result<Self, String> {
         let mut cmd = Command::new(exe);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -247,9 +357,9 @@ impl Connection {
         };
         let (result, _) = connection.request("initialize", json!({
             "protocolVersion": 1,
-            "clientCapabilities": {},
+            "clientCapabilities": {"session": {"configOptions": {"boolean": {}}}},
             "clientInfo": {"name": "triduo", "title": "Triduo", "version": env!("CARGO_PKG_VERSION")}
-        }), REQUEST_TIMEOUT).map_err(RpcError::message)?;
+        }), REQUEST_TIMEOUT, cancellation).map_err(RpcError::message)?;
         if result["protocolVersion"].as_u64() != Some(1) {
             return Err("Gemini 연결 프로토콜 버전이 지원되지 않습니다.".to_string());
         }
@@ -273,12 +383,13 @@ impl Connection {
             "authenticate",
             json!({"methodId": "oauth-personal"}),
             LOGIN_TIMEOUT,
+            None,
         )
         .map_err(RpcError::message)?;
         Ok(())
     }
 
-    fn new_session(&mut self) -> Result<String, RpcError> {
+    fn new_session(&mut self, cancellation: Option<&RunCancellation>) -> Result<Session, RpcError> {
         let cwd = env::current_dir().map_err(|error| {
             RpcError::Process(format!("Gemini 작업 폴더를 읽을 수 없습니다: {error}"))
         })?;
@@ -286,26 +397,116 @@ impl Connection {
             "session/new",
             json!({"cwd": cwd, "mcpServers": []}),
             REQUEST_TIMEOUT,
+            cancellation,
         )?;
-        result["sessionId"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| RpcError::Process("Gemini 세션 ID가 반환되지 않았습니다.".to_string()))
+        let id = result["sessionId"].as_str().ok_or_else(|| {
+            RpcError::Process("Gemini 세션 ID가 반환되지 않았습니다.".to_string())
+        })?;
+        Ok(Session {
+            id: id.into(),
+            config: result["configOptions"].clone(),
+            legacy_models: result["models"].clone(),
+            selected_model: None,
+        })
     }
 
-    fn prompt(&mut self, prompt: Vec<Value>) -> Result<String, String> {
-        let session_id = match self.first_session.take() {
-            Some(session_id) => session_id,
-            None => self.new_session().map_err(RpcError::message)?,
+    fn prepare_session(
+        &mut self, model: Option<&str>, cancellation: Option<&RunCancellation>,
+    ) -> Result<Session, String> {
+        let mut session = match self.first_session.take() {
+            Some(session) if model.is_some() || session.selected_model.is_none() => session,
+            _ => self.new_session(cancellation).map_err(RpcError::message)?,
         };
+        if let Some(model) = model.filter(|model| session.selected_model.as_deref() != Some(*model)) {
+            self.set_session_model(&mut session, model, cancellation)?;
+            session.selected_model = Some(model.into());
+        }
+        Ok(session)
+    }
+
+    fn set_session_model(
+        &mut self, session: &mut Session, model: &str, cancellation: Option<&RunCancellation>,
+    ) -> Result<(), String> {
+        if session.model_option().is_some() {
+            return self.set_session_choice(session, "model", model, cancellation);
+        }
+        if session.legacy_models["currentModelId"] == model {
+            return Ok(());
+        }
+        if !session.legacy_model_choices().any(|choice| choice["modelId"] == model) {
+            return Err(format!("Gemini does not offer the selected model ({model}) on this account."));
+        }
+        let (result, _) = self.request("session/set_model", json!({
+            "sessionId": session.id, "modelId": model
+        }), REQUEST_TIMEOUT, cancellation).map_err(RpcError::message)?;
+        if result["configOptions"].is_array() {
+            session.config = result["configOptions"].clone();
+        }
+        Ok(())
+    }
+
+    fn apply_session_option(
+        &mut self, session: &mut Session, option: &Value, value: Value, cancellation: Option<&RunCancellation>,
+    ) -> Result<(), String> {
+        if option["currentValue"] == value {
+            return Ok(());
+        }
+        let id = option["id"].as_str().ok_or("Gemini returned an invalid configuration option.")?;
+        let mut params = json!({"sessionId": session.id, "configId": id, "value": value});
+        if value.is_boolean() {
+            params["type"] = json!("boolean");
+        }
+        let (result, _) = self.request("session/set_config_option", params, REQUEST_TIMEOUT, cancellation)
+            .map_err(RpcError::message)?;
+        session.config = result["configOptions"].clone();
+        if session.config.as_array().is_some_and(|options| {
+            options.iter().any(|option| option["id"] == id && option["currentValue"] == value)
+        }) {
+            Ok(())
+        } else {
+            Err(format!("Gemini did not confirm the selected {id} ({value})."))
+        }
+    }
+
+    fn set_session_choice(
+        &mut self, session: &mut Session, category: &str, value: &str, cancellation: Option<&RunCancellation>,
+    ) -> Result<(), String> {
+        let option = session.option(category)
+            .ok_or_else(|| format!("Gemini does not expose a {category} selector for this session."))?;
+        if option["currentValue"] != value && !option_values(option).any(|choice| choice["value"] == value) {
+            return Err(format!("Gemini does not offer {value} for {category} on this account."));
+        }
+        let option = option.clone();
+        self.apply_session_option(session, &option, json!(value), cancellation)
+    }
+
+    fn prompt(
+        &mut self, prompt: Vec<Value>, settings: &ModelSettings, cancellation: &RunCancellation,
+    ) -> Result<String, String> {
+        let mut session = self.prepare_session(settings.model.as_deref(), Some(cancellation))?;
+        let effort = settings.effort.as_deref().and_then(|requested| {
+            let options = option_values(session.option("thought_level")?)
+                .filter_map(|choice| choice["value"].as_str());
+            supported_effort(requested, options).map(str::to_owned)
+        });
+        if let Some(effort) = effort {
+            self.set_session_choice(&mut session, "thought_level", &effort, Some(cancellation))?;
+        }
+        if settings.fast {
+            let (option, value) = session.fast_choice()
+                .ok_or("Fast is unavailable for this Gemini model. Choose another model or turn Fast off.")?;
+            let option = option.clone();
+            self.apply_session_option(&mut session, &option, value, Some(cancellation))?;
+        }
         let (result, text) = self
             .request(
                 "session/prompt",
                 json!({
-                    "sessionId": session_id,
+                    "sessionId": session.id,
                     "prompt": prompt
                 }),
                 PROMPT_TIMEOUT,
+                Some(cancellation),
             )
             .map_err(RpcError::message)?;
         if result["stopReason"] != "end_turn" || text.trim().is_empty() {
@@ -322,7 +523,12 @@ impl Connection {
         method: &str,
         params: Value,
         timeout: Duration,
+        cancellation: Option<&RunCancellation>,
     ) -> Result<(Value, String), RpcError> {
+        let is_canceled = || cancellation.is_some_and(RunCancellation::is_canceled);
+        if is_canceled() {
+            return Err(RpcError::Process(RUN_STOPPED.into()));
+        }
         let id = self.next_id;
         self.next_id += 1;
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
@@ -333,12 +539,19 @@ impl Connection {
         let mut received_progress = false;
         let mut text = String::new();
         loop {
-            let wait = deadline.saturating_duration_since(Instant::now());
+            if is_canceled() {
+                return Err(RpcError::Process(RUN_STOPPED.into()));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait = if cancellation.is_some() { remaining.min(CANCEL_POLL_INTERVAL) } else { remaining };
             let response = if wait.is_zero() {
                 Err(mpsc::RecvTimeoutError::Timeout)
             } else {
                 self.output.recv_timeout(wait)
             };
+            if matches!(response, Err(mpsc::RecvTimeoutError::Timeout)) && wait < remaining {
+                continue;
+            }
             let message = response.map_err(|error| {
                 RpcError::Process(match error {
                     mpsc::RecvTimeoutError::Timeout => {
@@ -397,6 +610,60 @@ impl Connection {
     fn send(&mut self, message: &Value) -> Result<(), RpcError> {
         writeln!(self.input, "{message}")
             .map_err(|error| RpcError::Process(format!("Gemini 요청 전달 실패: {error}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_grouped_models_and_antigravity_thinking_options() {
+        let session = Session { id: "example".into(), config: json!([
+            {"id": "model", "type": "select", "options": [
+                {"group": "gemini", "options": [{"value": "neon", "name": "Gemini Neon"}]}
+            ]},
+            {"id": "thinking_level", "type": "select", "options": [
+                {"value": "low", "name": "Low"}, {"value": "extra", "name": "XHigh"}
+            ]}
+        ]), legacy_models: Value::Null, selected_model: None };
+        let models: Vec<_> = option_values(session.option("model").unwrap()).collect();
+        assert_eq!(models[0]["value"], "neon");
+        let levels = option_values(session.option("thought_level").unwrap())
+            .filter_map(|value| value["value"].as_str());
+        assert_eq!(supported_effort("xhigh", levels), Some("extra"));
+    }
+
+    #[test]
+    fn uses_only_explicit_fast_options() {
+        let mut session = Session {
+            id: "example".into(),
+            config: json!([{"id": "accelerate", "category": "speed", "type": "boolean"}]),
+            legacy_models: Value::Null,
+            selected_model: None,
+        };
+        assert_eq!(session.fast_choice().unwrap().1, json!(true));
+        session.config = json!([{"id": "speed", "type": "select", "options": [
+            {"value": "standard", "name": "Standard"}, {"value": "ultrafast", "name": "Ultrafast"}
+        ]}]);
+        assert!(session.fast_choice().is_none());
+        session.config[0]["options"].as_array_mut().unwrap().push(json!({"value": "accelerated", "name": "Fast"}));
+        assert_eq!(session.fast_choice().unwrap().1, json!("accelerated"));
+    }
+
+    #[test]
+    fn lists_legacy_models_when_the_new_selector_is_missing_or_empty() {
+        let legacy = json!({
+            "currentModelId": "neon",
+            "availableModels": [{"modelId": "neon", "name": "Gemini Neon"}]
+        });
+        for config in [Value::Null, json!([{"id": "model", "type": "select", "options": []}])] {
+            let session = Session { id: "example".into(), config, legacy_models: legacy.clone(), selected_model: None };
+            let models = session.model_choices();
+            assert_eq!(models.len(), 1);
+            assert_eq!(models[0].value, "neon");
+            assert_eq!(models[0].label, "Gemini Neon");
+        }
     }
 }
 

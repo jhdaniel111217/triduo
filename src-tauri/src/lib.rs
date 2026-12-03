@@ -1,9 +1,11 @@
 mod antigravity;
 mod browser_cli;
+mod model_settings;
 
 use antigravity::GoogleConnection;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use browser_cli::{BrowserCli, ClaudeLogin, BROWSER_CLIS};
+use model_settings::{apply_cli_settings, cli_model_catalog, ModelCatalog, ModelSettings};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -11,10 +13,10 @@ use std::env;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Manager};
 
 #[cfg(windows)]
@@ -23,10 +25,12 @@ use std::os::windows::{fs::MetadataExt, process::CommandExt};
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+const CORRECTION_FORMAT_ERROR_PREFIX: &str = "Invalid correction response: ";
 const CONTEXT_LIMIT: usize = 12_000;
 const WALK_LIMIT: usize = 1_200;
 const DIAGNOSTIC_LIMIT: usize = 1_500;
 const TRIANGLE_BUDGET: u64 = 25_000;
+const SCENE_TRIANGLE_BUDGET: u64 = 2_000_000;
 const PREVIEW_FILE: &str = "preview_sheet.png";
 const ASSET_FILES: [(&str, &str); 5] = [
     ("asset.glb", "glb"),
@@ -39,6 +43,55 @@ static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct DeploymentLock(Mutex<()>);
+
+const RUN_STOPPED: &str = "Run stopped.";
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Default)]
+struct RunCancellation(Arc<AtomicBool>);
+
+impl RunCancellation {
+    fn is_canceled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.is_canceled() {
+            Err(RUN_STOPPED.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(Default)]
+struct ActiveRuns(Mutex<HashMap<String, RunCancellation>>);
+
+impl ActiveRuns {
+    fn cancellation(&self, run_id: &str) -> Result<RunCancellation, String> {
+        self.0
+            .lock()
+            .map_err(|_| "Run state is unavailable.")?
+            .get(run_id)
+            .cloned()
+            .ok_or_else(|| RUN_STOPPED.into())
+    }
+}
+
+#[tauri::command]
+fn begin_run(runs: tauri::State<ActiveRuns>, run_id: String) -> Result<(), String> {
+    runs.0.lock().map_err(|_| "Run state is unavailable.")?
+        .entry(run_id).or_default();
+    Ok(())
+}
+
+#[tauri::command]
+fn end_run(runs: tauri::State<ActiveRuns>, run_id: String) -> Result<(), String> {
+    if let Some(cancellation) = runs.0.lock().map_err(|_| "Run state is unavailable.")?.remove(&run_id) {
+        cancellation.0.store(true, Ordering::Release);
+    }
+    Ok(())
+}
 
 #[derive(Serialize, Clone)]
 pub struct AgentOutputPayload {
@@ -57,10 +110,34 @@ pub struct GeneratedArtifact {
 
 #[derive(Serialize, Deserialize)]
 pub struct AssetMeta {
+    /// "asset" for a game-ready model, "scene" for a camera-framed environment.
+    #[serde(default = "asset_mode")]
+    pub mode: String,
     pub triangle_count: u64,
     pub decimated: bool,
     pub dimensions_meters: [f64; 3],
     pub mesh_count: u64,
+    /// How the hero tile of a scene preview was rendered: "eevee" or "workbench".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hero_render: Option<String>,
+}
+
+fn asset_mode() -> String {
+    "asset".into()
+}
+
+impl AssetMeta {
+    fn is_scene(&self) -> bool {
+        self.mode == "scene"
+    }
+
+    fn triangle_budget(&self) -> u64 {
+        if self.is_scene() {
+            SCENE_TRIANGLE_BUDGET
+        } else {
+            TRIANGLE_BUDGET
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -784,9 +861,12 @@ fn merge_output_files(
         .get(fallback_index)
         .ok_or("Invalid correction owner.")?
         .0;
-    let updates = parse_output(fallback_agent, &corrections, fallback_index, true)?;
+    let updates = parse_output(fallback_agent, &corrections, fallback_index, true)
+        .map_err(|error| format!("{CORRECTION_FORMAT_ERROR_PREFIX}{error}"))?;
     if updates.is_empty() {
-        return Err("The response contained no complete corrected file blocks.".into());
+        return Err(format!(
+            "{CORRECTION_FORMAT_ERROR_PREFIX}The response contained no complete corrected file blocks."
+        ));
     }
     let mut groups = outputs
         .iter()
@@ -799,7 +879,7 @@ fn merge_output_files(
         let key = file_key(&update.path);
         if !seen.insert(key.clone()) {
             return Err(format!(
-                "The response supplied more than one correction for {}.",
+                "{CORRECTION_FORMAT_ERROR_PREFIX}The response supplied more than one correction for {}.",
                 update.path
             ));
         }
@@ -834,7 +914,10 @@ from pathlib import Path
 import bpy
 from mathutils import Vector
 
-BUDGET = 25000
+# Game assets stay within a real-time budget. A scene that defines a camera is a
+# cinematic environment, which keeps its authored detail up to a safety cap.
+ASSET_BUDGET = 25000
+SCENE_BUDGET = 2000000
 
 
 def mesh_objects():
@@ -921,10 +1004,10 @@ def align_to_floor(objects, low, high):
     bpy.context.view_layer.update()
 
 
-def enforce_budget(objects, original_count):
-    if original_count <= BUDGET:
+def enforce_budget(objects, original_count, budget):
+    if original_count <= budget:
         return False
-    ratio = BUDGET / original_count
+    ratio = budget / original_count
     decimators = []
     for obj in objects:
         modifier = obj.modifiers.new(name='Triduo Triangle Budget', type='DECIMATE')
@@ -933,12 +1016,12 @@ def enforce_budget(objects, original_count):
         decimators.append(modifier)
     for _ in range(8):
         triangle_count, _, _ = metrics(objects)
-        if triangle_count <= BUDGET:
+        if triangle_count <= budget:
             return True
-        ratio *= 0.98 * BUDGET / triangle_count
+        ratio *= 0.98 * budget / triangle_count
         for modifier in decimators:
             modifier.ratio = ratio
-    raise RuntimeError('The normalized scene still exceeds 25,000 triangles after decimation.')
+    raise RuntimeError(f'The normalized scene still exceeds {budget:,} triangles after decimation.')
 
 
 def glb_triangle_count(path):
@@ -966,10 +1049,9 @@ def glb_triangle_count(path):
     return count
 
 
-def render_previews(staging, low, high):
-    scene = bpy.context.scene
-    scene.render.engine = 'BLENDER_WORKBENCH'
-    scene.render.resolution_x = scene.render.resolution_y = size = 512
+def configure_png(scene, width, height):
+    scene.render.resolution_x = width
+    scene.render.resolution_y = height
     scene.render.resolution_percentage = 100
     scene.render.pixel_aspect_x = scene.render.pixel_aspect_y = 1
     scene.render.use_border = False
@@ -978,6 +1060,12 @@ def render_previews(staging, low, high):
     scene.render.image_settings.file_format = 'PNG'
     scene.render.image_settings.color_mode = 'RGBA'
     scene.render.image_settings.color_depth = '8'
+    # Markers could replace the selected camera during rendering.
+    scene.timeline_markers.clear()
+
+
+def configure_workbench(scene):
+    scene.render.engine = 'BLENDER_WORKBENCH'
     scene.view_settings.view_transform = 'Standard'
     scene.view_settings.look = 'None'
     scene.view_settings.exposure = 0
@@ -990,42 +1078,151 @@ def render_previews(staging, low, high):
     shading.cavity_type = 'BOTH'
     shading.show_shadows = False
 
-    center = (Vector(low) + Vector(high)) * 0.5
-    diameter = (Vector(high) - Vector(low)).length
+
+def preview_camera(scene):
     camera = bpy.data.cameras.new('Triduo Preview Camera')
     camera.type = 'ORTHO'
-    camera.ortho_scale = diameter * 1.16
-    camera.clip_start = diameter * 0.01
-    camera.clip_end = diameter * 10
     view_camera = bpy.data.objects.new(camera.name, camera)
     scene.collection.objects.link(view_camera)
     scene.camera = view_camera
-    # Markers could replace the selected camera during rendering.
-    scene.timeline_markers.clear()
+    return view_camera
 
-    row = size * 4
-    pixels = array('f', [0.0]) * (row * size)
-    combined = array('f', [0.0]) * (row * size * 3)
-    views = [('front', (0, -1, 0)), ('side', (1, 0, 0)), ('iso', (1, -1, 0.82))]
-    for index, (name, direction) in enumerate(views):
-        view_camera.location = center + Vector(direction).normalized() * (diameter * 2)
-        view_camera.rotation_euler = (center - view_camera.location).to_track_quat('-Z', 'Y').to_euler()
-        path = staging / f'view_{name}.png'
-        scene.render.filepath = str(path)
-        if 'FINISHED' not in bpy.ops.render.render(write_still=True):
-            raise RuntimeError(f'Blender could not render the {name} view.')
-        image = bpy.data.images.load(str(path), check_existing=False)
+
+def render_tile(scene, path, pixels):
+    scene.render.filepath = str(path)
+    if 'FINISHED' not in bpy.ops.render.render(write_still=True):
+        raise RuntimeError(f'Blender could not render {path.name}.')
+    image = bpy.data.images.load(str(path), check_existing=False)
+    try:
         image.pixels.foreach_get(pixels)
+    finally:
         bpy.data.images.remove(image)
-        for y in range(size):
-            start = (y * 3 + index) * row
-            combined[start:start + row] = pixels[y * row:(y + 1) * row]
 
-    sheet = bpy.data.images.new('Triduo Preview', width=size * 3, height=size, alpha=True)
+
+def save_sheet(staging, tiles, width, height):
+    row = width * 4
+    combined = array('f', [0.0]) * (row * height * len(tiles))
+    for index, pixels in enumerate(tiles):
+        for y in range(height):
+            start = (y * len(tiles) + index) * row
+            combined[start:start + row] = pixels[y * row:(y + 1) * row]
+    sheet = bpy.data.images.new('Triduo Preview', width=width * len(tiles), height=height, alpha=True)
     sheet.filepath_raw = str(staging / 'preview_sheet.png')
     sheet.file_format = 'PNG'
     sheet.pixels.foreach_set(combined)
     sheet.save()
+
+
+def render_previews(staging, low, high):
+    scene = bpy.context.scene
+    size = 512
+    configure_png(scene, size, size)
+    configure_workbench(scene)
+
+    center = (Vector(low) + Vector(high)) * 0.5
+    diameter = (Vector(high) - Vector(low)).length
+    view_camera = preview_camera(scene)
+    view_camera.data.ortho_scale = diameter * 1.16
+    view_camera.data.clip_start = diameter * 0.01
+    view_camera.data.clip_end = diameter * 10
+
+    tiles = []
+    views = [('front', (0, -1, 0)), ('side', (1, 0, 0)), ('iso', (1, -1, 0.82))]
+    for name, direction in views:
+        view_camera.location = center + Vector(direction).normalized() * (diameter * 2)
+        view_camera.rotation_euler = (center - view_camera.location).to_track_quat('-Z', 'Y').to_euler()
+        pixels = array('f', [0.0]) * (size * size * 4)
+        render_tile(scene, staging / f'view_{name}.png', pixels)
+        tiles.append(pixels)
+    save_sheet(staging, tiles, size, size)
+
+
+def focus_bounds(objects, low, high):
+    # Broad, flat objects such as lakes, ground planes, backdrop ranges, and haze
+    # volumes would hide or shrink the subject, so structural views leave them out.
+    span = [hi - lo for lo, hi in zip(low, high)]
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    focus_low = [math.inf] * 3
+    focus_high = [-math.inf] * 3
+    backdrop = []
+    for obj in objects:
+        evaluated = obj.evaluated_get(depsgraph)
+        corners = [evaluated.matrix_world @ Vector(corner) for corner in evaluated.bound_box]
+        object_low = [min(corner[axis] for corner in corners) for axis in range(3)]
+        object_high = [max(corner[axis] for corner in corners) for axis in range(3)]
+        width, depth, height = (hi - lo for lo, hi in zip(object_low, object_high))
+        broad = (span[0] > 0 and width >= span[0] * 0.5) or (span[1] > 0 and depth >= span[1] * 0.5)
+        if broad and height <= max(width, depth) * 0.35:
+            backdrop.append(obj)
+            continue
+        focus_low = [min(a, b) for a, b in zip(focus_low, object_low)]
+        focus_high = [max(a, b) for a, b in zip(focus_high, object_high)]
+    if not all(math.isfinite(value) for value in focus_low + focus_high):
+        return low, high, []
+    return focus_low, focus_high, backdrop
+
+
+def frame_ortho(view_camera, focus_low, focus_high, aspect):
+    corners = [Vector((x, y, z)) for x in (focus_low[0], focus_high[0])
+               for y in (focus_low[1], focus_high[1]) for z in (focus_low[2], focus_high[2])]
+    rotation = view_camera.rotation_euler.to_matrix()
+    right = rotation @ Vector((1, 0, 0))
+    up = rotation @ Vector((0, 1, 0))
+    across = max(corner.dot(right) for corner in corners) - min(corner.dot(right) for corner in corners)
+    tall = max(corner.dot(up) for corner in corners) - min(corner.dot(up) for corner in corners)
+    view_camera.data.ortho_scale = max(across, tall * aspect, 1e-3) * 1.08
+
+
+def render_engine_id(*names):
+    available = bpy.types.RenderSettings.bl_rna.properties['engine'].enum_items.keys()
+    return next((name for name in names if name in available), None)
+
+
+def render_scene_previews(staging, objects, low, high):
+    scene = bpy.context.scene
+    width, height = 800, 450
+    configure_png(scene, width, height)
+    tiles = []
+
+    # The hero tile is the authored shot: the scene's own camera, lights, materials, and color management.
+    hero_pixels = array('f', [0.0]) * (width * height * 4)
+    hero_render = None
+    engine = render_engine_id('BLENDER_EEVEE', 'BLENDER_EEVEE_NEXT')
+    if engine:
+        scene.render.engine = engine
+        try:
+            scene.eevee.taa_render_samples = 32
+        except AttributeError:
+            pass
+        try:
+            render_tile(scene, staging / 'view_hero.png', hero_pixels)
+            hero_render = 'eevee'
+        except RuntimeError as error:
+            print(f'TRIDUO_PREVIEW_WARNING=EEVEE hero render failed: {error}', flush=True)
+    configure_workbench(scene)
+    if hero_render is None:
+        render_tile(scene, staging / 'view_hero.png', hero_pixels)
+        hero_render = 'workbench'
+    tiles.append(hero_pixels)
+
+    focus_low, focus_high, backdrop = focus_bounds(objects, low, high)
+    print(f'TRIDUO_PREVIEW_FOCUS={focus_low} {focus_high} hidden={[obj.name for obj in backdrop]}', flush=True)
+    for obj in backdrop:
+        obj.hide_render = True
+    center = (Vector(focus_low) + Vector(focus_high)) * 0.5
+    scene_diameter = max((Vector(high) - Vector(low)).length, 1e-3)
+    view_camera = preview_camera(scene)
+    view_camera.data.clip_start = scene_diameter * 0.001
+    view_camera.data.clip_end = scene_diameter * 10
+    for name, direction in [('front', (0, -1, 0)), ('iso', (1, -1, 0.82))]:
+        view_camera.location = center + Vector(direction).normalized() * (scene_diameter * 2)
+        view_camera.rotation_euler = (center - view_camera.location).to_track_quat('-Z', 'Y').to_euler()
+        frame_ortho(view_camera, focus_low, focus_high, width / height)
+        pixels = array('f', [0.0]) * (width * height * 4)
+        render_tile(scene, staging / f'view_{name}.png', pixels)
+        tiles.append(pixels)
+    save_sheet(staging, tiles, width, height)
+    return hero_render
 
 
 def main():
@@ -1043,24 +1240,35 @@ def main():
     objects = mesh_objects()
     if not objects:
         raise RuntimeError('The Blender scripts did not create a mesh.')
+    scene = bpy.context.scene
+    cameras = [obj for obj in scene.objects if obj.type == 'CAMERA']
+    scene_mode = bool(cameras)
+    if scene_mode and (scene.camera is None or scene.camera.type != 'CAMERA'):
+        scene.camera = cameras[0]
+    budget = SCENE_BUDGET if scene_mode else ASSET_BUDGET
+
     enable_mesh_editing()
     recalculate_normals(objects)
-    _, low, high = metrics(objects)
-    align_to_floor(objects, low, high)
+    # A scene keeps its authored layout so its camera and lights stay aimed at the subject.
+    if not scene_mode:
+        _, low, high = metrics(objects)
+        align_to_floor(objects, low, high)
     original_count, _, _ = metrics(objects)
-    decimated = enforce_budget(objects, original_count)
-    if decimated:
+    decimated = enforce_budget(objects, original_count, budget)
+    if decimated and not scene_mode:
         _, low, high = metrics(objects)
         align_to_floor(objects, low, high)
     triangles, low, high = metrics(objects)
-    if triangles > BUDGET:
-        raise RuntimeError('The scene exceeds 25,000 triangles after final alignment.')
-    tolerance = max(1.0, *(hi - lo for lo, hi in zip(low, high))) * 1e-5
-    if max(abs((low[0] + high[0]) * 0.5), abs((low[1] + high[1]) * 0.5), abs(low[2])) > tolerance:
-        raise RuntimeError('The evaluated geometry could not be aligned to the floor and centered.')
+    if triangles > budget:
+        raise RuntimeError(f'The scene exceeds {budget:,} triangles after final alignment.')
+    if not scene_mode:
+        tolerance = max(1.0, *(hi - lo for lo, hi in zip(low, high))) * 1e-5
+        if max(abs((low[0] + high[0]) * 0.5), abs((low[1] + high[1]) * 0.5), abs(low[2])) > tolerance:
+            raise RuntimeError('The evaluated geometry could not be aligned to the floor and centered.')
 
-    units = bpy.context.scene.unit_settings.scale_length
+    units = scene.unit_settings.scale_length
     metadata = {
+        'mode': 'scene' if scene_mode else 'asset',
         'triangle_count': triangles,
         'decimated': decimated,
         'dimensions_meters': [(hi - lo) * units for lo, hi in zip(low, high)],
@@ -1082,7 +1290,10 @@ def main():
     if exported_triangles != triangles:
         raise RuntimeError(f'The GLB contains {exported_triangles} triangles; expected {triangles}.')
     print('TRIDUO_BLENDER_BLOCK=preview', flush=True)
-    render_previews(staging, low, high)
+    if scene_mode:
+        metadata['hero_render'] = render_scene_previews(staging, objects, low, high)
+    else:
+        render_previews(staging, low, high)
     (staging / 'asset_meta.json').write_text(
         json.dumps(metadata, indent=2, allow_nan=False) + '\n', encoding='utf-8'
     )
@@ -1164,14 +1375,86 @@ fn diagnostic(log: &str) -> String {
     head
 }
 
-fn check_command(cmd: &mut Command, dir: &Path, tool: &str) -> Result<(), BuildFailure> {
-    let output = hidden(
-        cmd.current_dir(dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped()),
-    )
-    .output()
+fn terminate_run_child(child: &mut Child) {
+    #[cfg(windows)]
+    {
+        // Some CLI entry points are CMD shims with child processes of their own.
+        let mut taskkill = Command::new("taskkill.exe");
+        taskkill.args(["/F", "/T", "/PID", &child.id().to_string()]);
+        let _ = hidden(taskkill.stdout(Stdio::null()).stderr(Stdio::null())).status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn run_child_command(
+    cmd: &mut Command,
+    input: Option<&str>,
+    cancellation: &RunCancellation,
+) -> io::Result<Output> {
+    let canceled = || io::Error::new(io::ErrorKind::Interrupted, RUN_STOPPED);
+    if cancellation.is_canceled() {
+        return Err(canceled());
+    }
+    let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
+    let mut child = hidden(cmd.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped())).spawn()?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let output_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes)?;
+        Ok::<_, io::Error>(bytes)
+    });
+    let error_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes)?;
+        Ok::<_, io::Error>(bytes)
+    });
+    let writer = input.map(|text| {
+        let text = text.to_owned();
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        std::thread::spawn(move || stdin.write_all(text.as_bytes()))
+    });
+    let mut status = None;
+    let status = loop {
+        if cancellation.is_canceled() {
+            terminate_run_child(&mut child);
+            return Err(canceled());
+        }
+        if status.is_none() {
+            status = match child.try_wait() {
+                Ok(status) => status,
+                Err(error) => {
+                    terminate_run_child(&mut child);
+                    return Err(error);
+                }
+            };
+        }
+        if let Some(status) = status {
+            if output_reader.is_finished() && error_reader.is_finished()
+                && writer.as_ref().is_none_or(|writer| writer.is_finished())
+            {
+                break status;
+            }
+        }
+        std::thread::sleep(CANCEL_POLL_INTERVAL);
+    };
+    let thread_error = |_| io::Error::other("Process I/O thread stopped.");
+    let stdout = output_reader.join().map_err(thread_error)??;
+    let stderr = error_reader.join().map_err(thread_error)??;
+    if let Some(writer) = writer {
+        let written = writer.join().map_err(thread_error)?;
+        if status.success() {
+            written?;
+        }
+    }
+    Ok(Output { status, stdout, stderr })
+}
+
+fn check_command(
+    cmd: &mut Command, dir: &Path, tool: &str, cancellation: &RunCancellation,
+) -> Result<(), BuildFailure> {
+    let output = run_child_command(cmd.current_dir(dir), None, cancellation)
     .map_err(|err| BuildFailure {
         tool: tool.into(),
         dir: dir.to_path_buf(),
@@ -1245,7 +1528,9 @@ fn python_command() -> Command {
     }
 }
 
-fn verify_non_blender_file(base: &Path, file: &GeneratedFile) -> Result<bool, BuildFailure> {
+fn verify_non_blender_file(
+    base: &Path, file: &GeneratedFile, cancellation: &RunCancellation,
+) -> Result<bool, BuildFailure> {
     let path = base.join(&file.path);
     let (mut command, tool) = match file.extension().as_str() {
         "json" => {
@@ -1279,7 +1564,7 @@ fn verify_non_blender_file(base: &Path, file: &GeneratedFile) -> Result<bool, Bu
         }
         _ => return Ok(false),
     };
-    check_command(&mut command, base, tool)?;
+    check_command(&mut command, base, tool, cancellation)?;
     Ok(true)
 }
 
@@ -1291,6 +1576,7 @@ struct StackFailure {
 fn verify_workspace_build(
     base: &Path,
     files: &[&GeneratedFile],
+    cancellation: &RunCancellation,
 ) -> Result<Vec<(PathBuf, BuildKind)>, StackFailure> {
     if files.is_empty() {
         return Ok(Vec::new());
@@ -1311,7 +1597,7 @@ fn verify_workspace_build(
         let exists =
             |name: &str| safe_join_under_base(&dir, name).is_some_and(|path| path.is_file());
         let mut verify = |mut cmd: Command, tool: &str, kind| {
-            check_command(&mut cmd, &dir, tool).map_err(|check| StackFailure { check, kind })?;
+            check_command(&mut cmd, &dir, tool, cancellation).map_err(|check| StackFailure { check, kind })?;
             passed.push((dir.clone(), kind));
             Ok(())
         };
@@ -1776,6 +2062,7 @@ fn build_blender_asset(
     exe: &Path,
     files: &[GeneratedFile],
     revision: Option<&GeneratedFile>,
+    cancellation: &RunCancellation,
 ) -> Result<AssetMeta, BlenderFailure> {
     let local_failure = |log| BlenderFailure {
         log,
@@ -1805,8 +2092,7 @@ fn build_blender_asset(
             .map_err(|err| local_failure(format!("Cannot stage {}: {err}", file.path)))?;
         cmd.arg(base.join(&file.path)).arg(source);
     }
-    let output = hidden(cmd.stdin(Stdio::null()))
-        .output()
+    let output = run_child_command(&mut cmd, None, cancellation)
         .map_err(|err| local_failure(format!("Cannot start Blender: {err}")))?;
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1825,8 +2111,9 @@ fn build_blender_asset(
         .map_err(|err| local_failure(format!("Cannot read Blender asset metadata: {err}")))?;
     let metadata: AssetMeta = serde_json::from_slice(&raw)
         .map_err(|err| local_failure(format!("Invalid Blender asset metadata: {err}")))?;
-    if metadata.triangle_count == 0
-        || metadata.triangle_count > TRIANGLE_BUDGET
+    if !matches!(metadata.mode.as_str(), "asset" | "scene")
+        || metadata.triangle_count == 0
+        || metadata.triangle_count > metadata.triangle_budget()
         || metadata.mesh_count == 0
         || metadata
             .dimensions_meters
@@ -1846,6 +2133,7 @@ fn build_blender_asset(
             return Err(local_failure(format!("Blender produced an empty {name}.")));
         }
     }
+    cancellation.check().map_err(local_failure)?;
     publish_blender_files(base, &staged.0, revision).map_err(local_failure)?;
     Ok(metadata)
 }
@@ -1926,12 +2214,17 @@ fn deploy_to_workspace(
     outputs: &[(String, String)],
     applied_files: HashMap<String, String>,
     visual_revision: bool,
+    cancellation: &RunCancellation,
 ) -> DeployResult {
     let mut result = DeployResult::new(base);
     result.applied_files = applied_files;
     let mut files: Vec<GeneratedFile> = Vec::new();
     let mut indexed: HashMap<String, usize> = HashMap::new();
     for (owner, (agent, output)) in outputs.iter().enumerate() {
+        if cancellation.is_canceled() {
+            result.message = RUN_STOPPED.into();
+            return result;
+        }
         let batch = match parse_output(agent, output, owner, false) {
             Ok(batch) => batch,
             Err(log) => {
@@ -1973,6 +2266,10 @@ fn deploy_to_workspace(
     let mut blender_files = Vec::new();
     let mut pending = Vec::new();
     for file in &files {
+        if cancellation.is_canceled() {
+            result.message = RUN_STOPPED.into();
+            return result;
+        }
         let destination = safe_join_under_base(base, &file.path).filter(|_| {
             !file
                 .path
@@ -2085,6 +2382,10 @@ fn deploy_to_workspace(
         }
     } else {
         for (file, destination, key) in &pending {
+            if cancellation.is_canceled() {
+                result.message = RUN_STOPPED.into();
+                return result;
+            }
             if let Err(log) = apply_smart_patch(destination, &file.contents) {
                 return result.failure(
                     "Workspace patch or write failed",
@@ -2111,7 +2412,11 @@ fn deploy_to_workspace(
         .collect();
     let mut syntax_checked = BTreeSet::new();
     for file in &software_files {
-        match verify_non_blender_file(base, file) {
+        if cancellation.is_canceled() {
+            result.message = RUN_STOPPED.into();
+            return result;
+        }
+        match verify_non_blender_file(base, file, cancellation) {
             Ok(true) => {
                 syntax_checked.insert(file.path.as_str());
             }
@@ -2127,7 +2432,7 @@ fn deploy_to_workspace(
             }
         }
     }
-    let checks = match verify_workspace_build(base, &software_files) {
+    let checks = match verify_workspace_build(base, &software_files, cancellation) {
         Ok(checks) => checks,
         Err(failure) => {
             let file = responsible_file(base, &software_files, &failure);
@@ -2161,7 +2466,7 @@ fn deploy_to_workspace(
                 outputs,
             );
         };
-        match build_blender_asset(base, &exe, &blender_files, revision) {
+        match build_blender_asset(base, &exe, &blender_files, revision, cancellation) {
             Ok(metadata) => result.asset_meta = Some(metadata),
             Err(failure) => {
                 let file = failure
@@ -2226,6 +2531,7 @@ fn deploy_to_workspace(
 #[tauri::command]
 async fn auto_deploy_outputs(
     app: tauri::AppHandle,
+    run_id: String,
     mission: String,
     outputs: Vec<(String, String)>,
     workspace_dir: Option<String>,
@@ -2233,12 +2539,14 @@ async fn auto_deploy_outputs(
     visual_revision: Option<bool>,
     open_tools: Option<bool>,
 ) -> Result<DeployResult, String> {
+    let cancellation = app.state::<ActiveRuns>().cancellation(&run_id)?;
     tokio::task::spawn_blocking(move || {
         let lock = app.state::<DeploymentLock>();
         let _guard = lock
             .0
             .lock()
             .map_err(|_| "The deployment lock is unavailable.".to_string())?;
+        cancellation.check()?;
         let base = match workspace_root(workspace_dir.as_deref())? {
             Some(root) => root,
             None => create_generated_workspace(&mission)?,
@@ -2248,8 +2556,9 @@ async fn auto_deploy_outputs(
             &outputs,
             applied_files.unwrap_or_default(),
             visual_revision.unwrap_or(false),
+            &cancellation,
         );
-        if result.success && open_tools.unwrap_or(true) {
+        if result.success && !cancellation.is_canceled() && open_tools.unwrap_or(true) {
             open_workspace_tools(&base, result.asset_meta.is_some());
         }
         Ok(result)
@@ -2434,22 +2743,6 @@ fn vscode_command() -> Command {
 }
 
 #[tauri::command]
-fn launch_local_tool(tool: String) -> Result<String, String> {
-    let mut command = match tool.as_str() {
-        "vscode" => vscode_command(),
-        "blender" => Command::new(find_blender_executable().ok_or("Blender could not be found.")?),
-        _ => return Err(format!("Unsupported tool: {tool}")),
-    };
-    if tool == "vscode" {
-        hidden(&mut command);
-    }
-    command
-        .spawn()
-        .map(|_| format!("Opened {tool}."))
-        .map_err(|err| format!("Cannot open {tool}: {err}"))
-}
-
-#[tauri::command]
 async fn setup_cli_agent(app: tauri::AppHandle, agent: String) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
         let progress = |message: &str| {
@@ -2486,18 +2779,34 @@ fn cancel_claude_sign_in(login: tauri::State<'_, ClaudeLogin>) -> Result<(), Str
 }
 
 #[tauri::command]
+async fn agent_models(app: tauri::AppHandle, agent: String, model: Option<String>) -> Result<ModelCatalog, String> {
+    tokio::task::spawn_blocking(move || match agent.as_str() {
+        "gemini" => {
+            let data_dir = app.path().app_local_data_dir().map_err(|error| error.to_string())?;
+            app.state::<GoogleConnection>().models(&data_dir, model.as_deref()).map_err(|error| english_provider_message(&error))
+        }
+        "chatgpt" | "claude" => Ok(cli_model_catalog(&agent, model.as_deref())),
+        _ => Err("Unsupported provider.".into()),
+    }).await.map_err(|error| format!("Cannot load models: {error}"))?
+}
+
+#[tauri::command]
 async fn check_auth_status(app: tauri::AppHandle) -> Result<String, String> {
     let gemini_app = app.clone();
     let gemini = tokio::task::spawn_blocking(move || {
-        let connected = gemini_app
-            .path()
-            .app_local_data_dir()
-            .is_ok_and(|data_dir| {
-                gemini_app
-                    .state::<GoogleConnection>()
-                    .check_saved_session(&data_dir)
-            });
-        let status = if connected { "gemini:1" } else { "gemini:0" };
+        let Ok(data_dir) = gemini_app.path().app_local_data_dir() else {
+            let _ = gemini_app.emit("agent-auth-status", "gemini:error");
+            return;
+        };
+        let connection = gemini_app.state::<GoogleConnection>();
+        if GoogleConnection::was_connected(&data_dir) {
+            let _ = gemini_app.emit("agent-auth-status", "gemini:cached");
+        }
+        let status = match connection.check_saved_session(&data_dir) {
+            Ok(()) => "gemini:1",
+            Err(error) if GoogleConnection::requires_sign_in(&error) => "gemini:0",
+            Err(_) => "gemini:error",
+        };
         let _ = gemini_app.emit("agent-auth-status", status);
     });
     let other_agents = tokio::task::spawn_blocking(move || {
@@ -2533,33 +2842,29 @@ fn window_control(window: tauri::Window, action: String) {
     }
 }
 
-fn run_single_cli_invocation(agent: &str, full_prompt: &str) -> Result<String, String> {
+fn run_single_cli_invocation(
+    agent: &str, full_prompt: &str, settings: &ModelSettings, cancellation: &RunCancellation,
+) -> Result<String, String> {
     let cli = BrowserCli::for_agent(agent).map_err(|err| english_provider_message(&err))?;
     let mut cmd = cli
         .command()
         .map_err(|err| english_provider_message(&err))?;
-    cmd.args(cli.prompt_args);
-    send_cli_prompt(cmd, cli.label, full_prompt)
+    if agent == "chatgpt" {
+        cmd.arg("exec");
+        apply_cli_settings(&mut cmd, agent, settings)?;
+        cmd.arg("-");
+    } else {
+        cmd.args(cli.prompt_args);
+        apply_cli_settings(&mut cmd, agent, settings)?;
+    }
+    send_cli_prompt(cmd, cli.label, full_prompt, cancellation)
 }
 
-fn send_cli_prompt(mut cmd: Command, label: &str, full_prompt: &str) -> Result<String, String> {
-    hidden(
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped()),
-    );
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("Cannot start {label} CLI: {err}"))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| format!("Cannot open {label} CLI input."))?;
-    let (output, write_result) = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || stdin.write_all(full_prompt.as_bytes()));
-        (child.wait_with_output(), writer.join())
-    });
-    let output = output.map_err(|err| format!("Cannot read {label} CLI output: {err}"))?;
+fn send_cli_prompt(
+    mut cmd: Command, label: &str, full_prompt: &str, cancellation: &RunCancellation,
+) -> Result<String, String> {
+    let output = run_child_command(&mut cmd, Some(full_prompt), cancellation)
+        .map_err(|err| format!("Cannot run {label} CLI: {err}"))?;
     if !output.status.success() {
         return Err(format!(
             "{label} CLI failed ({}): {}",
@@ -2567,9 +2872,6 @@ fn send_cli_prompt(mut cmd: Command, label: &str, full_prompt: &str) -> Result<S
             diagnostic(&combined_output(&output))
         ));
     }
-    write_result
-        .map_err(|_| format!("{label} CLI input task stopped."))?
-        .map_err(|err| format!("Cannot send the {label} CLI prompt: {err}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let response = stdout.trim();
     if response.is_empty() {
@@ -2584,6 +2886,8 @@ fn run_cli_vision(
     prompt: &str,
     preview: &Path,
     image: &[u8],
+    settings: &ModelSettings,
+    cancellation: &RunCancellation,
 ) -> Result<String, String> {
     let cli = BrowserCli::for_agent(agent).map_err(|err| english_provider_message(&err))?;
     let mut cmd = cli
@@ -2597,9 +2901,10 @@ fn run_cli_vision(
             "read-only",
             "--image",
         ])
-        .arg(preview)
-        .args(["--", "-"]);
-        return send_cli_prompt(cmd, cli.label, prompt);
+        .arg(preview);
+        apply_cli_settings(&mut cmd, agent, settings)?;
+        cmd.args(["--", "-"]);
+        return send_cli_prompt(cmd, cli.label, prompt, cancellation);
     }
 
     cmd.args(cli.prompt_args).args([
@@ -2613,6 +2918,7 @@ fn run_cli_vision(
         "--strict-mcp-config",
         "--no-session-persistence",
     ]);
+    apply_cli_settings(&mut cmd, agent, settings)?;
     let message = serde_json::json!({
         "type": "user",
         "session_id": "",
@@ -2623,7 +2929,7 @@ fn run_cli_vision(
                 "data": BASE64.encode(image)}},
         ]},
     });
-    let events = send_cli_prompt(cmd, cli.label, &format!("{message}\n"))?;
+    let events = send_cli_prompt(cmd, cli.label, &format!("{message}\n"), cancellation)?;
     let result = events
         .lines()
         .rev()
@@ -2642,13 +2948,18 @@ fn run_cli_vision(
 #[tauri::command]
 async fn critique_3d_render(
     app: tauri::AppHandle,
+    run_id: String,
     agent: String,
     mission: String,
     preview_path: String,
     asset_meta_json: String,
     bpy_code: String,
+    model_settings: Option<ModelSettings>,
 ) -> Result<Option<String>, String> {
+    let settings = model_settings.unwrap_or_default();
+    let cancellation = app.state::<ActiveRuns>().cancellation(&run_id)?;
     tokio::task::spawn_blocking(move || {
+        cancellation.check()?;
         const MAX_PREVIEW_SIZE: u64 = 5 * 1024 * 1024;
         let selected = Path::new(&preview_path);
         let preview_dir = selected.parent().filter(|path| path.is_absolute())
@@ -2665,10 +2976,22 @@ async fn critique_3d_render(
             return Err("Blender preview must be a PNG of at most 5 MiB.".into());
         }
 
-        let prompt = format!(
+        let is_scene = serde_json::from_str::<AssetMeta>(&asset_meta_json)
+            .is_ok_and(|meta| meta.is_scene());
+        let inspection = if is_scene {
+            "Inspect the attached three-panel render of the requested scene. From left to right: the final shot through the scene's own camera, \
+             rendered with its lighting, materials, and color management; then a front view and a 3/4 view, both untextured and framed on the main subject. \
+             Check the final shot for composition, lighting readability, and whether the requested subjects are in frame. \
+             Check the structural views for floating parts, buried doors, bridges or stairs ending at blank walls or cutting through terrain, and overlapping roofs. \
+             If the scene meets the mission, reply ONLY with VISUAL_OK."
+        } else {
             "Inspect the attached 3-view render (Front, Side, 3/4, from left to right) against the requested 3D asset. \
              Check for floating disconnected parts, inverted proportions, or severe clipping. \
-             If the geometry looks solid and cohesive, reply ONLY with VISUAL_OK. \
+             If the geometry looks solid and cohesive, reply ONLY with VISUAL_OK."
+        };
+        let prompt = format!(
+            "{inspection} \
+             Otherwise output ONLY one fenced Python code block with the corrected complete Blender script, including import bpy. \
              Otherwise output ONLY one fenced Python code block with the corrected complete Blender script, including import bpy. \
              Start the block with the existing # file: path of the script you are replacing. \
              If several scripts contributed, replace only the script responsible for the defect and preserve its role in the build. \
@@ -2678,11 +3001,12 @@ async fn critique_3d_render(
         let reply = if agent == "gemini" {
             let data_dir = app.path().app_local_data_dir().map_err(|err| err.to_string())?;
             app.state::<GoogleConnection>()
-                .prompt_with_image(&data_dir, &prompt, &BASE64.encode(&image))
+                .prompt_with_image(&data_dir, &prompt, &BASE64.encode(&image), &settings, &cancellation)
                 .map_err(|err| english_provider_message(&err))?
         } else {
-            run_cli_vision(&agent, &prompt, &preview, &image)?
+            run_cli_vision(&agent, &prompt, &preview, &image, &settings, &cancellation)?
         };
+        cancellation.check()?;
         let reply = reply.trim();
         if reply == "VISUAL_OK" {
             return Ok(None);
@@ -2725,15 +3049,21 @@ fn assemble_prompt(
 #[tauri::command]
 async fn execute_cli_step(
     app: tauri::AppHandle,
+    run_id: String,
     agent: String,
     role_instruction: String,
     mission: String,
     previous_output: Option<String>,
     workspace_dir: Option<String>,
+    model_settings: Option<ModelSettings>,
 ) -> Result<String, String> {
+    let settings = model_settings.unwrap_or_default();
+    let cancellation = app.state::<ActiveRuns>().cancellation(&run_id)?;
+    let worker = cancellation.clone();
     let selected_agent = agent.clone();
     let worker_app = app.clone();
     let result = tokio::task::spawn_blocking(move || {
+        worker.check()?;
         let workspace = workspace_root(workspace_dir.as_deref())?;
         let prompt = assemble_prompt(
             &role_instruction,
@@ -2748,7 +3078,8 @@ async fn execute_cli_step(
                 .map_err(|err| err.to_string())?;
             let result = worker_app
                 .state::<GoogleConnection>()
-                .prompt(&data_dir, &prompt);
+                .prompt(&data_dir, &prompt, &settings, &worker);
+            worker.check()?;
             match &result {
                 Ok(_) => {
                     let _ = worker_app.emit("agent-auth-status", "gemini:1");
@@ -2760,11 +3091,12 @@ async fn execute_cli_step(
             }
             return result.map_err(|err| english_provider_message(&err));
         }
-        run_single_cli_invocation(&selected_agent, &prompt)
+        run_single_cli_invocation(&selected_agent, &prompt, &settings, &worker)
     })
     .await
     .map_err(|err| format!("Agent task failed: {err}"))??;
 
+    cancellation.check()?;
     let _ = app.emit(
         "agent-output-updated",
         AgentOutputPayload {
@@ -2782,15 +3114,18 @@ pub fn run() {
         .manage(GoogleConnection::default())
         .manage(ClaudeLogin::default())
         .manage(DeploymentLock::default())
+        .manage(ActiveRuns::default())
         .invoke_handler(tauri::generate_handler![
-            launch_local_tool,
             auto_deploy_outputs,
             critique_3d_render,
             open_deployed_workspace,
             setup_cli_agent,
             cancel_claude_sign_in,
             execute_cli_step,
+            begin_run,
+            end_run,
             check_auth_status,
+            agent_models,
             open_folder_in_explorer,
             window_control,
             pick_workspace_folder,
@@ -2806,6 +3141,58 @@ mod tests {
 
     fn workspace() -> TempDirectory {
         TempDirectory::new(&env::temp_dir()).unwrap()
+    }
+
+    #[test]
+    fn invalid_corrections_are_distinct_from_invalid_worker_output() {
+        let original = vec![("gemini".into(), "```text\n# file: sample.txt\nbefore\n```".into())];
+        let prose = merge_output_files(original.clone(), "I fixed the file.".into(), 0).unwrap_err();
+        assert!(prose.starts_with(CORRECTION_FORMAT_ERROR_PREFIX));
+        let no_header = merge_output_files(original.clone(), "```text\nafter\n```".into(), 0).unwrap_err();
+        assert!(no_header.starts_with(CORRECTION_FORMAT_ERROR_PREFIX));
+        let fixed = "```text\n# file: sample.txt\nafter\n```";
+        let merged = merge_output_files(original, fixed.into(), 0).unwrap();
+        assert!(merged[0].1.contains("after"));
+        let broken_original = vec![("gemini".into(), "```text\n# file: sample.txt".into())];
+        let error = merge_output_files(broken_original, fixed.into(), 0).unwrap_err();
+        assert!(!error.starts_with(CORRECTION_FORMAT_ERROR_PREFIX));
+    }
+
+    #[test]
+    fn canceled_deployment_leaves_pending_files_unwritten() {
+        let dir = workspace();
+        let cancellation = RunCancellation::default();
+        cancellation.0.store(true, Ordering::Release);
+        let outputs = [("gemini".into(), "```text\n# file: sample.txt\ntext\n```".into())];
+        let result = deploy_to_workspace(&dir.0, &outputs, HashMap::new(), false, &cancellation);
+        assert_eq!(result.message, RUN_STOPPED);
+        assert!(!dir.0.join("sample.txt").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stops_a_running_child_without_waiting_for_its_output() {
+        let dir = workspace();
+        let started = dir.0.join("started");
+        let cancellation = RunCancellation::default();
+        let worker = cancellation.clone();
+        let directory = dir.0.clone();
+        let process = std::thread::spawn(move || {
+            let mut cmd = Command::new("powershell.exe");
+            cmd.current_dir(directory).args(["-NoProfile", "-NonInteractive", "-Command",
+                "Set-Content -LiteralPath started -Value ready; Start-Sleep -Seconds 30"]);
+            run_child_command(&mut cmd, None, &worker)
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !started.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(CANCEL_POLL_INTERVAL);
+        }
+        let stopped_at = std::time::Instant::now();
+        cancellation.0.store(true, Ordering::Release);
+        let result = process.join().expect("worker thread");
+        assert!(started.exists(), "test subprocess did not start");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(stopped_at.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
@@ -2872,7 +3259,8 @@ mod tests {
         );
         fs::write(root.join("first.txt"), "old\n").unwrap();
         fs::write(root.join("second.txt"), "original\n").unwrap();
-        let initial = deploy_to_workspace(root, &[first.clone(), invalid], HashMap::new(), false);
+        let cancellation = RunCancellation::default();
+        let initial = deploy_to_workspace(root, &[first.clone(), invalid], HashMap::new(), false, &cancellation);
         assert_eq!(initial.failed_output_index, Some(1));
         assert_eq!(fs::read_to_string(root.join("first.txt")).unwrap(), "new\n");
         assert_eq!(
@@ -2880,7 +3268,7 @@ mod tests {
             "original\n"
         );
         let corrected = ("claude".into(), "```text\n# file: second.txt\n<<<<<<< SEARCH\noriginal\n=======\ncorrected\n>>>>>>> REPLACE\n```".into());
-        let retry = deploy_to_workspace(root, &[first, corrected], initial.applied_files, false);
+        let retry = deploy_to_workspace(root, &[first, corrected], initial.applied_files, false, &cancellation);
         assert!(retry.success, "{:?}", retry.error_log);
         assert_eq!(
             fs::read_to_string(root.join("second.txt")).unwrap(),

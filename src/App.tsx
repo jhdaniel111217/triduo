@@ -5,6 +5,7 @@ import { join } from "@tauri-apps/api/path";
 import "./App.css";
 
 type AgentType = "gemini" | "chatgpt" | "claude";
+type ReasoningEffort = "low" | "medium" | "high" | "xhigh";
 type Stage = "idle" | "planning" | "coding" | "deploying" | "done" | "error";
 
 interface WorkerTask {
@@ -15,7 +16,32 @@ interface WorkerTask {
   output: string;
   feedbackInput: string;
   dependsOn: AgentType[];
+  effort?: ReasoningEffort;
 }
+
+interface DelegationPlan {
+  architecture: string;
+  reviewEffort?: ReasoningEffort;
+  tasks: WorkerTask[];
+}
+
+interface ModelChoice {
+  value: string;
+  label: string;
+}
+
+interface ProviderSettings {
+  model: string;
+  effort: ReasoningEffort | "auto";
+  fast: boolean;
+}
+
+interface ModelCatalog {
+  models: ModelChoice[];
+  fast_available: boolean;
+}
+
+type AllProviderSettings = Record<AgentType, ProviderSettings>;
 
 interface GeneratedArtifact {
   name: string;
@@ -26,6 +52,8 @@ interface GeneratedArtifact {
 }
 
 interface AssetMeta {
+  mode: "asset" | "scene";
+  hero_render?: "eevee" | "workbench";
   triangle_count: number;
   decimated: boolean;
   dimensions_meters: [number, number, number];
@@ -50,11 +78,15 @@ interface RunContext {
   mission: string;
   workspaceDir: string | null;
   appliedFiles: Record<string, string>;
+  reviewEffort?: ReasoningEffort;
 }
 
 interface Operation {
+  id: string;
+  registered: Promise<void>;
   stopped: boolean;
   startedAt: number;
+  providers: AllProviderSettings;
 }
 
 const AGENT_LABELS: Record<AgentType, string> = {
@@ -64,8 +96,35 @@ const AGENT_LABELS: Record<AgentType, string> = {
 };
 
 const ALL_AGENTS: AgentType[] = ["gemini", "chatgpt", "claude"];
+const PROVIDER_SETTINGS_KEY = "triduo.provider-settings";
+const PROVIDER_NAMES: Record<AgentType, string> = { gemini: "Gemini", chatgpt: "ChatGPT", claude: "Claude" };
+
+function loadProviderSettings(): AllProviderSettings {
+  const defaults: AllProviderSettings = {
+    gemini: { model: "", effort: "auto", fast: false },
+    chatgpt: { model: "", effort: "auto", fast: false },
+    claude: { model: "", effort: "auto", fast: false },
+  };
+  try {
+    const stored: Partial<AllProviderSettings> | null = JSON.parse(localStorage.getItem(PROVIDER_SETTINGS_KEY) ?? "null");
+    const legacy: Partial<Record<AgentType, string>> | null = JSON.parse(localStorage.getItem("triduo.provider-models") ?? "null");
+    for (const agent of ALL_AGENTS) {
+      const saved = stored?.[agent];
+      const model = saved?.model ?? legacy?.[agent];
+      defaults[agent] = {
+        model: typeof model === "string" && /^[a-z0-9][a-z0-9_.:-]{0,120}$/i.test(model) ? model : "",
+        effort: parseEffort(saved?.effort) ?? "auto",
+        fast: saved?.fast === true,
+      };
+    }
+  } catch {
+    // Keep defaults when preferences cannot be read.
+  }
+  return defaults;
+}
 const CLAUDE_PLAN_NOTICE = "Claude Code requires an eligible plan. Free plans can’t connect.";
 const MAX_RETRIES = 2;
+const CORRECTION_FORMAT_ERROR_PREFIX = "Invalid correction response: ";
 const FILE_RULE = [
   "Return one Markdown code block per file and leave file writes to Triduo.",
   "Start every block with a workspace-relative path header, such as // file: src/main.ts or # file: scripts/model.py.",
@@ -75,9 +134,8 @@ const FILE_RULE = [
 ].join("\n");
 const REVIEW_RULE =
   "Inspect all worker outputs for cross-file import mismatches, missing types, or runtime bugs. " +
-  "If everything is consistent, reply ONLY with APPROVED. " +
-  "When correcting a worker's pending edit, return the full set of intended changes against the current on-disk file. " +
-  "Output only corrected file blocks.\n" + FILE_RULE;
+  "If no changes are needed, return exactly APPROVED on a single line. Otherwise, return only complete corrected file blocks. " +
+  "When correcting a worker's pending edit, return the full set of intended changes against the current on-disk file.\n" + FILE_RULE;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -92,23 +150,29 @@ function isAgent(value: unknown): value is AgentType {
   return typeof value === "string" && ALL_AGENTS.some((agent) => agent === value);
 }
 
-function delegatedTasks(plan: string, participants: AgentType[], mission: string): WorkerTask[] {
+function parseEffort(value: unknown): ReasoningEffort | undefined {
+  const effort = typeof value === "string" ? value.trim().toLowerCase() : "";
+  if (effort === "low" || effort === "medium" || effort === "high" || effort === "xhigh") return effort;
+  if (effort === "extra") return "xhigh";
+}
+
+function parseDelegation(plan: string, participants: AgentType[], mission: string): DelegationPlan | null {
   const json = plan.trim().match(/^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i)?.[1] ?? plan.trim();
-  let parsed: { mode?: unknown; tasks?: unknown };
+  let parsed: { mode?: unknown; architecture?: unknown; review_effort?: unknown; tasks?: unknown };
   try {
     parsed = JSON.parse(json);
   } catch {
     if (/"mode"\s*:\s*"delegate"/.test(json)) throw new Error("The Commander returned invalid delegation JSON.");
-    return [];
+    return null;
   }
-  if (parsed?.mode !== "delegate") return [];
+  if (parsed?.mode !== "delegate") return null;
   if (!Array.isArray(parsed.tasks) || parsed.tasks.length === 0) {
     throw new Error("The Commander must assign at least one delegation task.");
   }
   const assigned = new Set<AgentType>();
-  return parsed.tasks.map((task: unknown, id: number): WorkerTask => {
+  const tasks = parsed.tasks.map((task: unknown, id: number): WorkerTask => {
     if (!task || typeof task !== "object") throw new Error(`Delegation task ${id + 1} is invalid.`);
-    const fields = task as { agent?: unknown; role?: unknown; prompt?: unknown; depends_on?: unknown };
+    const fields = task as { agent?: unknown; role?: unknown; prompt?: unknown; depends_on?: unknown; effort?: unknown };
     const agent = typeof fields.agent === "string" ? fields.agent.trim().toLowerCase() : "";
     if (!isAgent(agent) || !participants.includes(agent)) {
       throw new Error(`Delegation task ${id + 1} requires an enabled agent.`);
@@ -125,22 +189,24 @@ function delegatedTasks(plan: string, participants: AgentType[], mission: string
       return dependency;
     });
     return {
-      id, agent, dependsOn: [...new Set(dependsOn)],
+      id, agent, dependsOn: [...new Set(dependsOn)], effort: parseEffort(fields.effort),
       assignedRole: typeof fields.role === "string" && fields.role.trim() ? fields.role : "Implementation",
       prompt: typeof fields.prompt === "string" && fields.prompt.trim() ? fields.prompt : mission,
       output: "",
       feedbackInput: "",
     };
   });
+  const architecture = typeof parsed.architecture === "string" ? parsed.architecture.trim() : "";
+  return { architecture, tasks, reviewEffort: parseEffort(parsed.review_effort) };
 }
 
-function taskWaves(tasks: WorkerTask[]): WorkerTask[][] {
+function orderTasks(tasks: WorkerTask[]): WorkerTask[] {
   const agents = new Set(tasks.map(({ agent }) => agent));
   for (const task of tasks) {
     const missing = task.dependsOn.find((agent) => !agents.has(agent));
     if (missing) throw new Error(`Task ${task.agent} depends on unassigned agent ${missing}.`);
   }
-  const waves: WorkerTask[][] = [];
+  const ordered: WorkerTask[] = [];
   const finished = new Set<AgentType>();
   let pending = tasks;
   while (pending.length) {
@@ -148,26 +214,74 @@ function taskWaves(tasks: WorkerTask[]): WorkerTask[][] {
     if (ready.length === 0) {
       throw new Error(`The Commander created a dependency cycle involving ${pending.map(({ agent }) => agent).join(", ")}.`);
     }
-    waves.push(ready);
+    ordered.push(...ready);
     ready.forEach(({ agent }) => finished.add(agent));
     pending = pending.filter(({ agent }) => !finished.has(agent));
   }
-  return waves;
+  return ordered;
+}
+
+async function executeTasks(
+  tasks: WorkerTask[],
+  stopped: () => boolean,
+  execute: (task: WorkerTask, upstream: { agent: AgentType; output: string }[]) => Promise<string>,
+  updateProgress: (running: AgentType[], completed: WorkerTask[]) => void,
+): Promise<WorkerTask[]> {
+  const ordered = orderTasks(tasks);
+  const pending = new Map<AgentType, Promise<void>>();
+  const running = new Set<AgentType>();
+  const outputs = new Map<AgentType, string>();
+  let failure: Error | undefined;
+
+  const currentTasks = () => tasks.map((task) => ({ ...task, output: outputs.get(task.agent) ?? "" }));
+  function reportProgress() {
+    if (!stopped()) updateProgress([...running], currentTasks());
+  }
+
+  async function runTask(task: WorkerTask) {
+    await Promise.all(task.dependsOn.map((agent) => pending.get(agent)));
+    if (stopped() || failure) return;
+    running.add(task.agent);
+    reportProgress();
+    try {
+      const upstream = task.dependsOn.map((agent) => ({ agent, output: outputs.get(agent)! }));
+      const output = await execute(task, upstream);
+      if (!stopped()) outputs.set(task.agent, output);
+    } catch (error) {
+      failure ??= new Error(`${AGENT_LABELS[task.agent]} · ${errorMessage(error)}`);
+    } finally {
+      running.delete(task.agent);
+      reportProgress();
+    }
+  }
+
+  for (const task of ordered) pending.set(task.agent, runTask(task));
+  await Promise.all(pending.values());
+  if (failure) throw failure;
+  return currentTasks();
 }
 
 function payloadOf(tasks: WorkerTask[]): [AgentType, string][] {
   return tasks.map(({ agent, output }) => [agent, output]);
 }
 
+function settingsFor(operation: Operation, agent: AgentType, plannedEffort?: ReasoningEffort) {
+  const { model, effort, fast } = operation.providers[agent];
+  return { model: model || undefined, effort: effort === "auto" ? plannedEffort : effort, fast };
+}
+
 function requestAgent(
+  operation: Operation,
   agent: AgentType,
   roleInstruction: string,
   mission: string,
   workspaceDir: string | null,
   previousOutput: string | null = null,
+  effort?: ReasoningEffort,
 ): Promise<string> {
   return invoke<string>("execute_cli_step", {
-    agent, roleInstruction, mission, workspaceDir, previousOutput,
+    runId: operation.id, agent, roleInstruction, mission, workspaceDir, previousOutput,
+    modelSettings: settingsFor(operation, agent, effort),
   });
 }
 
@@ -178,6 +292,41 @@ async function mergeCorrections(tasks: WorkerTask[], corrections: string, fallba
   return tasks.map((task, index) => ({ ...task, output: merged[index][1] }));
 }
 
+function reviewApproved(reply: string): boolean {
+  const text = reply.trim();
+  const body = text.match(/^```(?:text|plaintext)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i)?.[1] ?? text;
+  return /^(?:APPROVED\.?|\*\*APPROVED\.?\*\*)$/i.test(body.trim());
+}
+
+async function requestFormattedCorrection(
+  operation: Operation,
+  tasks: WorkerTask[],
+  fallbackIndex: number,
+  request: (retryNote?: string) => Promise<string>,
+): Promise<WorkerTask[]> {
+  const reply = await request();
+  if (operation.stopped) return tasks;
+  try {
+    return await mergeCorrections(tasks, reply, fallbackIndex);
+  } catch (error) {
+    if (operation.stopped) return tasks;
+    const message = errorMessage(error);
+    if (!message.startsWith(CORRECTION_FORMAT_ERROR_PREFIX)) throw error;
+    const retry = await request(`\nYour previous correction was rejected. ${message} Regenerate the changed files in complete fenced blocks, with a file header inside each block and a closing fence.`);
+    if (operation.stopped) return tasks;
+    return mergeCorrections(tasks, retry, fallbackIndex);
+  }
+}
+
+function LightningIcon() {
+  return (
+    <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M13 2.5 4.8 13.6H11l-1 7.9 9.2-11.1h-6.4l.2-7.9Z" />
+    </svg>
+  );
+}
+
 function App() {
   const [mission, setMission] = useState("");
   const [workspacePath, setWorkspacePath] = useState("");
@@ -186,6 +335,17 @@ function App() {
     gemini: false, chatgpt: false, claude: false,
   });
   const [status, setStatus] = useState("Ready");
+  const [providers, setProviders] = useState(loadProviderSettings);
+  const [modelProvider, setModelProvider] = useState<AgentType>("gemini");
+  const [modelsOpen, setModelsOpen] = useState(false);
+  const [fastMenuOpen, setFastMenuOpen] = useState(false);
+  const fastMenu = useRef<HTMLDivElement>(null);
+  const fastButton = useRef<HTMLButtonElement>(null);
+  const [modelReload, setModelReload] = useState(0);
+  const [modelCatalogs, setModelCatalogs] = useState<Partial<Record<AgentType, { model: string; catalog: ModelCatalog }>>>({});
+  const [modelLoadErrors, setModelLoadErrors] = useState<Partial<Record<AgentType, string>>>({});
+  const modelDialog = useRef<HTMLDialogElement>(null);
+  const [geminiStartup, setGeminiStartup] = useState<"checking" | "failed" | null>("checking");
   const [connectingAgent, setConnectingAgent] = useState<AgentType | null>(null);
   const [claudeSignInStarted, setClaudeSignInStarted] = useState(false);
   const [stepStage, setStepStage] = useState<Stage>("idle");
@@ -201,7 +361,7 @@ function App() {
   const [assetMeta, setAssetMeta] = useState<AssetMeta | null>(null);
   const [outputDir, setOutputDir] = useState("");
   const [deployErrorLog, setDeployErrorLog] = useState<string | null>(null);
-  const [visualReviewWarning, setVisualReviewWarning] = useState<string | null>(null);
+  const [reviewWarnings, setReviewWarnings] = useState<string[]>([]);
   const [isRunning, setIsRunning] = useState(false);
   const [totalSeconds, setTotalSeconds] = useState<number | null>(null);
   const [copiedAgent, setCopiedAgent] = useState<number | null>(null);
@@ -245,14 +405,6 @@ function App() {
     void invoke("cancel_claude_sign_in").catch((error) => setStatus(errorMessage(error)));
   }
 
-  async function handleLaunchTool(tool: string) {
-    try {
-      setStatus(await invoke<string>("launch_local_tool", { tool }));
-    } catch (error) {
-      setStatus(errorMessage(error));
-    }
-  }
-
   async function handlePickWorkspace() {
     if (activeOperation.current || pickingWorkspace) return;
     setPickingWorkspace(true);
@@ -277,34 +429,129 @@ function App() {
   }
 
   useEffect(() => {
+    let mounted = true;
     const authListener = listen<string>("agent-auth-status", ({ payload }) => {
       const [agent, ready] = payload.split(":");
-      if (isAgent(agent)) setCliReady((previous) => ({ ...previous, [agent]: ready === "1" }));
+      if (!mounted || !isAgent(agent)) return;
+      if (agent === "gemini" && ready !== "cached") {
+        setGeminiStartup(ready === "error" ? "failed" : null);
+      }
+      setCliReady((previous) => ({ ...previous, [agent]: ready === "1" || ready === "cached" }));
     });
-    void authListener.then(() => invoke("check_auth_status")).catch(() => {});
+    void authListener.then(() => {
+      if (mounted) return invoke("check_auth_status");
+    }).catch(() => {
+      if (mounted) setGeminiStartup("failed");
+    });
     const setupListener = listen<string>("agent-setup-status", ({ payload }) => setStatus(payload));
     const claudeListener = listen("claude-sign-in-started", () => setClaudeSignInStarted(true));
     return () => {
+      mounted = false;
       void authListener.then((unlisten) => unlisten());
       void setupListener.then((unlisten) => unlisten());
       void claudeListener.then((unlisten) => unlisten());
     };
   }, []);
 
+  const providerSettings = providers[modelProvider];
+  const selectedModel = providerSettings.model;
+  const canLoadGeminiModels = cliReady.gemini && geminiStartup !== "checking";
+  const canLoadModels = modelProvider !== "gemini" || canLoadGeminiModels;
+  const modelLoadError = modelLoadErrors[modelProvider];
+  const activeFastProviders = ALL_AGENTS.filter((agent) => agent === commander || enabledWorkers[agent]);
+  const hasFastEnabled = activeFastProviders.some((agent) => providers[agent].fast);
+  const geminiModel = providers.gemini.model;
+  const chatgptModel = providers.chatgpt.model;
+  const claudeModel = providers.claude.model;
+  const providerCatalog = modelCatalogs[modelProvider];
+  const catalogForModel = providerCatalog?.model === selectedModel ? providerCatalog.catalog : undefined;
+  const modelChoices = providerCatalog?.catalog.models ?? [];
+  const modelStatus = !canLoadModels
+    ? geminiStartup === "checking" ? "Checking connection…" : "Connect Gemini to list models."
+    : modelLoadError ? "Could not load model settings."
+    : !catalogForModel ? "Loading model settings…"
+    : modelChoices.length === 0 ? "This account returned no selectable models." : "";
+
+  useEffect(() => {
+    if (!modelsOpen && !fastMenuOpen) return;
+    let mounted = true;
+    const knownModels = { gemini: geminiModel, chatgpt: chatgptModel, claude: claudeModel };
+    const agents = modelsOpen ? [modelProvider] : ALL_AGENTS.filter((agent) => agent === commander || enabledWorkers[agent]);
+    for (const agent of agents) {
+      if (agent === "gemini" && !canLoadGeminiModels) continue;
+      const model = knownModels[agent];
+      setModelLoadErrors((previous) => ({ ...previous, [agent]: undefined }));
+      void invoke<ModelCatalog>("agent_models", { agent, model: model || null }).then((catalog) => {
+        if (mounted) setModelCatalogs((previous) => ({ ...previous, [agent]: { model, catalog } }));
+      }).catch((error) => {
+        if (mounted) setModelLoadErrors((previous) => ({ ...previous, [agent]: errorMessage(error) }));
+      });
+    }
+    return () => { mounted = false; };
+  }, [modelsOpen, fastMenuOpen, modelProvider, geminiModel, chatgptModel, claudeModel, canLoadGeminiModels, modelReload, commander, enabledWorkers]);
+
+  useEffect(() => {
+    if (!fastMenuOpen) return;
+    function dismissOutside(event: PointerEvent) {
+      if (event.target instanceof Node && !fastMenu.current?.contains(event.target)) setFastMenuOpen(false);
+    }
+    function dismissOnEscape(event: KeyboardEvent) {
+      if (event.key !== "Escape") return;
+      setFastMenuOpen(false);
+      fastButton.current?.focus();
+    }
+    document.addEventListener("pointerdown", dismissOutside);
+    document.addEventListener("keydown", dismissOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", dismissOutside);
+      document.removeEventListener("keydown", dismissOnEscape);
+    };
+  }, [fastMenuOpen]);
+
+  function openModelSettings() {
+    setFastMenuOpen(false);
+    setModelProvider(commander);
+    setModelsOpen(true);
+    modelDialog.current?.showModal();
+  }
+
+  useEffect(() => {
+    try { localStorage.setItem(PROVIDER_SETTINGS_KEY, JSON.stringify(providers)); } catch {
+      // Keep the selection active in this window.
+    }
+  }, [providers]);
+
+  function updateProviderSettings(agent: AgentType, update: Partial<ProviderSettings>) {
+    setProviders((current) => ({ ...current, [agent]: { ...current[agent], ...update } }));
+  }
+
   function startOperation(stage: Stage): Operation {
-    const operation = { stopped: false, startedAt: performance.now() };
+    const id = crypto.randomUUID();
+    const operation = {
+      id,
+      registered: invoke<void>("begin_run", { runId: id }),
+      stopped: false,
+      startedAt: performance.now(),
+      providers,
+    };
     activeOperation.current = operation;
+    setFastMenuOpen(false);
     setTotalSeconds(null);
     setIsRunning(true);
     setStepStage(stage);
     setDeployErrorLog(null);
-    setVisualReviewWarning(null);
+    setReviewWarnings([]);
     return operation;
   }
 
   function finishOperation(operation: Operation) {
     if (activeOperation.current !== operation) return;
     activeOperation.current = null;
+    void operation.registered.then(() => invoke("end_run", { runId: operation.id })).catch((error) => {
+      if (operation.stopped && activeOperation.current === null) {
+        setStatus("Run stopped · " + errorMessage(error));
+      }
+    });
     setTotalSeconds(Math.floor((performance.now() - operation.startedAt) / 1000));
     setIsRunning(false);
     if (operation.stopped) {
@@ -320,8 +567,9 @@ function App() {
     setStatus(message);
   }
 
-  function deploy(context: RunContext, tasks: WorkerTask[], visualRevision = false) {
+  function deploy(operation: Operation, context: RunContext, tasks: WorkerTask[], visualRevision = false) {
     return invoke<DeployResult>("auto_deploy_outputs", {
+      runId: operation.id,
       mission: context.mission,
       outputs: payloadOf(tasks),
       workspaceDir: context.workspaceDir,
@@ -337,13 +585,17 @@ function App() {
     const sources = result.blender_sources;
     const owner = tasks[sources[0].owner];
     setStatus(`Visual review · ${AGENT_LABELS[owner.agent]} is checking the three Blender views…`);
+    const previewPath = await join(result.output_dir, "preview_sheet.png");
+    if (operation.stopped) return "";
     const revision = await invoke<string | null>("critique_3d_render", {
+      runId: operation.id,
       agent: owner.agent,
+      modelSettings: settingsFor(operation, owner.agent, context.reviewEffort ?? "low"),
       mission: [
         ...new Set([context.mission, ...sources.map((source) => tasks[source.owner].prompt)]),
         feedback ? `[Refinement Request]\n${feedback}` : "",
       ].filter(Boolean).join("\n\n"),
-      previewPath: await join(result.output_dir, "preview_sheet.png"),
+      previewPath,
       assetMetaJson: JSON.stringify(result.asset_meta),
       bpyCode: sources.map(({ path, contents }) => `# file: ${path}\n${contents}`).join("\n\n"),
     });
@@ -362,13 +614,13 @@ function App() {
     const revisedTasks = await mergeCorrections(tasks, correction, file.owner);
     if (operation.stopped) return "";
     setStatus("Rebuilding the Blender asset with the visual correction…");
-    const revised = await deploy(context, revisedTasks, true);
+    const revised = await deploy(operation, context, revisedTasks, true);
+    if (revised.success) context.appliedFiles = revised.applied_files;
+    if (operation.stopped) return "";
     if (!revised.success) throw new Error(revised.error_log || revised.message);
-    context.appliedFiles = revised.applied_files;
     setWorkerTasks(revisedTasks);
     setDeployArtifacts(revised.artifacts);
     setAssetMeta(revised.asset_meta);
-    if (operation.stopped) return "";
     return `${revised.message} · Rebuilt with the visual correction`;
   }
 
@@ -378,14 +630,12 @@ function App() {
       setStepStage("deploying");
       setDeployErrorLog(null);
       setStatus(attempt === 0 ? "Writing files and verifying the workspace…" : `Verifying repair ${attempt}/${MAX_RETRIES}…`);
-      const result = await deploy(context, tasks);
+      const result = await deploy(operation, context, tasks);
       context.appliedFiles = result.applied_files;
 
-      if (result.output_dir) {
-        context.workspaceDir = result.output_dir;
-        setOutputDir(result.output_dir);
-      }
+      if (result.output_dir) context.workspaceDir = result.output_dir;
       if (operation.stopped) return;
+      if (result.output_dir) setOutputDir(result.output_dir);
       setDeployArtifacts(result.artifacts);
       setAssetMeta(result.asset_meta);
       if (result.success) {
@@ -394,7 +644,9 @@ function App() {
           try {
             summary = await critiqueAsset(context, tasks, result, operation, feedback);
           } catch (error) {
-            if (!operation.stopped) setVisualReviewWarning(errorMessage(error));
+            if (!operation.stopped) {
+              setReviewWarnings((warnings) => [...warnings, `Visual review or rebuild incomplete. ${errorMessage(error)}`]);
+            }
           }
         }
         if (operation.stopped) return;
@@ -416,42 +668,55 @@ function App() {
 
       setStepStage("coding");
       setStatus(`Repair ${attempt + 1}/${MAX_RETRIES} · ${AGENT_LABELS[task.agent]} is addressing verification errors…`);
-      const correction = await requestAgent(
-        task.agent,
-        `Fix the reported verification error. ${FILE_RULE}\nReturn the changed file blocks only. If the entire output was malformed, regenerate every file block for the affected task.`,
+      const requestRepair = (retryNote = "") => requestAgent(
+        operation, task.agent,
+        `Fix the reported verification error. ${FILE_RULE}\nReturn the changed file blocks only. If the entire output was malformed, regenerate every file block for the affected task.${retryNote}`,
         [context.mission, result.failed_file ? `[Affected File]\n${result.failed_file}` : "", `[Verification Error]\n${result.error_log}`]
           .filter(Boolean).join("\n\n"),
         context.workspaceDir,
         JSON.stringify(tasks.map(({ agent, assignedRole, output }) => ({ agent, assignedRole, output }))),
+        task.effort ?? "medium",
       );
-      if (operation.stopped) return;
-      tasks = result.message === "Invalid generated output"
-        ? tasks.map((item, index) => index === repairIndex ? { ...item, output: correction } : item)
-        : await mergeCorrections(tasks, correction, repairIndex);
+      if (result.message === "Invalid generated output") {
+        const correction = await requestRepair();
+        if (operation.stopped) return;
+        tasks = tasks.map((item, index) => index === repairIndex ? { ...item, output: correction } : item);
+      } else {
+        tasks = await requestFormattedCorrection(operation, tasks, repairIndex, requestRepair);
+      }
       if (!operation.stopped) setWorkerTasks(tasks);
     }
   }
 
   async function reviewTasks(context: RunContext, tasks: WorkerTask[], plan: string, operation: Operation) {
     setStatus(`Review · ${AGENT_LABELS[commander]} is checking cross-file integration…`);
-    const reply = await requestAgent(
-      commander, REVIEW_RULE, context.mission, context.workspaceDir,
-      JSON.stringify(tasks.map(({ agent, assignedRole, output }) => ({ agent, assignedRole, output }))),
-    );
-    if (operation.stopped) return tasks;
-    setCommanderPlanLog(`${plan}\n\n[Review]\n${reply.trim()}`);
-    if (reply.trim() === "APPROVED") return tasks;
-    const reviewTask: WorkerTask = {
-      id: Math.max(...tasks.map(({ id }) => id)) + 1,
-      agent: commander,
-      assignedRole: "Cross-review additions",
-      prompt: context.mission,
-      output: "",
-      feedbackInput: "",
-      dependsOn: [],
-    };
-    const reviewed = await mergeCorrections([...tasks, reviewTask], reply, tasks.length);
-    return reviewed.filter((task) => task.id !== reviewTask.id || task.output.trim());
+    try {
+      const reply = await requestAgent(
+        operation, commander, REVIEW_RULE, context.mission, context.workspaceDir,
+        JSON.stringify(tasks.map(({ agent, assignedRole, output }) => ({ agent, assignedRole, output }))),
+        context.reviewEffort ?? "low",
+      );
+      if (operation.stopped) return tasks;
+      setCommanderPlanLog(`${plan}\n\n[Review]\n${reply.trim()}`);
+      if (reviewApproved(reply)) return tasks;
+      const reviewTask: WorkerTask = {
+        id: Math.max(...tasks.map(({ id }) => id)) + 1,
+        agent: commander,
+        assignedRole: "Cross-review additions",
+        effort: context.reviewEffort ?? "low",
+        prompt: context.mission,
+        output: "",
+        feedbackInput: "",
+        dependsOn: [],
+      };
+      const reviewed = await mergeCorrections([...tasks, reviewTask], reply, tasks.length);
+      return reviewed.filter((task) => task.id !== reviewTask.id || task.output.trim());
+    } catch (error) {
+      if (!operation.stopped) {
+        setReviewWarnings((warnings) => [...warnings, `Cross-review incomplete. ${errorMessage(error)}`]);
+      }
+      return tasks;
+    }
   }
 
   async function handleStartCommand() {
@@ -476,55 +741,61 @@ function App() {
     setOutputDir("");
     setStatus(`Plan · ${AGENT_LABELS[commander]} is preparing the task…`);
     try {
+      await operation.registered;
+      if (operation.stopped) return;
       const instructions = [
         "You are the architecture commander. Choose a direct implementation for a simple task or delegate a multi-file or mixed-stack task.",
         commanderSelfWork ? "" : "The commander is excluded from implementation. Always delegate.",
-        `Allowed implementation agents: ${participants.join(", ")}.`,
+        `Allowed implementation agents and run settings: ${participants.map((agent) => {
+          const { model, effort, fast } = operation.providers[agent];
+          return `${agent} (${model || "provider default"}, ${effort === "auto" ? "choose effort" : `fixed ${effort} effort`}${fast ? ", Fast requested" : ""})`;
+        }).join(", ")}.`,
         `For direct implementation, output code blocks only. ${FILE_RULE} Use import bpy for Blender Python.`,
         "For delegation, output only one JSON object with this shape: " +
-          '{"mode":"delegate","architecture":"one-line design","tasks":[{"agent":"allowed agent","role":"implementation role","prompt":"specific instructions","depends_on":[]}]}.',
-        "Assign at most one task per agent and one owner per file. In depends_on, list only assigned agents whose outputs this task needs. Use [] for independent tasks. Avoid dependency cycles.",
-        "For a 3D worker, request complete Blender Python code using import bpy.",
+          '{"mode":"delegate","architecture":"shared design and concrete integration contract","review_effort":"low","tasks":[{"agent":"allowed agent","role":"implementation role","prompt":"specific instructions","effort":"medium","depends_on":[]}]}.',
+        "Assign at most one task per agent and one owner per file. Design work to start in parallel by default. Split along boundaries that can be agreed in this plan.",
+        "Put the shared integration contract in architecture. Triduo sends it to every worker at the start. Include relevant paths, interfaces, conventions, or fixed layout coordinates. Each worker prompt should define what that worker owns.",
+        "Use depends_on only if a worker needs another assigned worker’s actual completed output as input and you cannot specify the needed information in the shared contract. Shared interfaces, shared coordinates, final assembly, and final review alone do not require a wait. Use [] whenever the worker can start from the plan. Avoid dependency cycles.",
+        "For a 3D worker, request complete Blender Python code using import bpy. Coordinate units, placement, connection points, and scene ownership up front so workers can model independently whenever possible.",
+        "Triduo treats Blender output that defines a camera as a cinematic scene: it keeps its layout and up to 2,000,000 triangles, and previews through that camera with the scene lighting. Output without a camera is a game asset: Triduo centers it on the floor and reduces it to 25,000 triangles. For an environment or shot, assign one worker to create the camera.",
+        "Choose effort for each worker and review_effort for cross-file and visual review. Use low for routine work and quick drafts, medium for standard implementation, high for genuinely complex work, and xhigh only when the mission calls for unusually deep reasoning. Avoid raising effort across the whole run for a single hard task.",
+        "Balance parallel tasks by expected completion time, accounting for the selected models and requested effort. Treat Gemini as the usual fast choice for large output and start Claude with a smaller, clearly bounded task. Give the largest or most complex task to the fastest suitable agent.",
       ].filter(Boolean).join("\n");
-      const plan = await requestAgent(commander, instructions, goal, context.workspaceDir);
+      const plan = await requestAgent(operation, commander, instructions, goal, context.workspaceDir, null, "medium");
       if (operation.stopped) return;
       setCommanderPlanLog(plan);
 
-      let tasks = delegatedTasks(plan, participants, goal);
-      const delegated = tasks.length > 0 || !commanderSelfWork;
-      if (!delegated) {
+      const delegation = parseDelegation(plan, participants, goal);
+      context.reviewEffort = delegation?.reviewEffort;
+      let tasks: WorkerTask[];
+      if (!delegation && commanderSelfWork) {
         tasks = [{ id: 0, agent: commander, assignedRole: "Direct implementation", prompt: goal, output: plan, feedbackInput: "", dependsOn: [] }];
       } else {
-        if (tasks.length === 0) {
-          tasks = [{ id: 0, agent: participants[0], assignedRole: "Implementation", prompt: goal, output: "", feedbackInput: "", dependsOn: [] }];
-        }
+        tasks = delegation?.tasks ?? [{ id: 0, agent: participants[0], assignedRole: "Implementation", prompt: goal, output: "", feedbackInput: "", dependsOn: [] }];
         setStepStage("coding");
         setWorkerTasks(tasks);
-        const completed = new Map<AgentType, string>();
-        for (const wave of taskWaves(tasks)) {
-          if (operation.stopped) return;
-          setStatus(`Execute ${completed.size}/${tasks.length} complete · ${wave.map(({ agent }) => AGENT_LABELS[agent]).join(", ")} working…`);
-          const replies = await Promise.all(wave.map(async (task) => {
-            const upstream = task.dependsOn.map((agent) => ({ agent, output: completed.get(agent) }));
-            try {
-              const output = await requestAgent(
-                task.agent, `Assigned role: ${task.assignedRole}\n${FILE_RULE}\nOutput code blocks only.`,
-                task.prompt === goal ? goal : `${goal}\n\n[Assigned Task]\n${task.prompt}`,
-                context.workspaceDir, upstream.length ? JSON.stringify(upstream) : null,
-              );
-              return { agent: task.agent, output };
-            } catch (error) {
-              return { agent: task.agent, error: errorMessage(error) };
+        tasks = await executeTasks(
+          tasks,
+          () => operation.stopped,
+          (task, upstream) => requestAgent(
+            operation, task.agent, `Assigned role: ${task.assignedRole}\n${FILE_RULE}\nOutput code blocks only.`,
+            [
+              goal,
+              delegation?.architecture ? `[Shared Implementation Plan]\n${delegation.architecture}` : "",
+              task.prompt !== goal ? `[Assigned Task]\n${task.prompt}` : "",
+            ].filter(Boolean).join("\n\n"),
+            context.workspaceDir, upstream.length ? JSON.stringify(upstream) : null,
+            task.effort ?? "medium",
+          ),
+          (running, current) => {
+            setWorkerTasks(current);
+            if (running.length) {
+              const completed = current.filter(({ output }) => Boolean(output)).length;
+              setStatus(`Execute ${completed}/${current.length} complete · ${running.map((agent) => AGENT_LABELS[agent]).join(", ")} working…`);
             }
-          }));
-          if (operation.stopped) return;
-          for (const reply of replies) {
-            if (reply.error !== undefined) throw new Error(`${AGENT_LABELS[reply.agent]} · ${reply.error}`);
-            completed.set(reply.agent, reply.output);
-          }
-          tasks = tasks.map((task) => ({ ...task, output: completed.get(task.agent) ?? "" }));
-          setWorkerTasks(tasks);
-        }
+          },
+        );
+        if (operation.stopped) return;
         if (crossReview && canCrossReview) tasks = await reviewTasks(context, tasks, plan, operation);
       }
       if (operation.stopped) return;
@@ -547,13 +818,14 @@ function App() {
     const operation = startOperation("coding");
     setStatus(`Refine · ${AGENT_LABELS[task.agent]} is applying your feedback…`);
     try {
-      const updatedCode = await requestAgent(
-        task.agent, `Apply the feedback. ${FILE_RULE} Return only the changed file blocks.`,
-        `[Original Mission]\n${context.mission}\n\n[Refinement Request]\n${task.feedbackInput.trim()}`,
-        context.workspaceDir, task.output,
-      );
+      await operation.registered;
       if (operation.stopped) return;
-      const updated = await mergeCorrections(workerTasks, updatedCode, index);
+      const requestRefinement = (retryNote = "") => requestAgent(
+        operation, task.agent, `Apply the feedback. ${FILE_RULE} Return only the changed file blocks.${retryNote}`,
+        `[Original Mission]\n${context.mission}\n\n[Refinement Request]\n${task.feedbackInput.trim()}`,
+        context.workspaceDir, task.output, task.effort ?? "medium",
+      );
+      const updated = await requestFormattedCorrection(operation, workerTasks, index, requestRefinement);
       if (operation.stopped) return;
       const tasks = updated.map((item) => item.id === taskId ? { ...item, feedbackInput: "" } : item);
       setWorkerTasks(tasks);
@@ -566,9 +838,10 @@ function App() {
   }
 
   function handleStop() {
-    if (!activeOperation.current) return;
-    activeOperation.current.stopped = true;
-    setStatus("Stopping after the current step…");
+    const operation = activeOperation.current;
+    if (!operation) return;
+    operation.stopped = true;
+    finishOperation(operation);
   }
 
   async function handleCopyCode(taskId: number, text: string) {
@@ -607,24 +880,19 @@ function App() {
         </div>
 
         <div className="topbar-actions">
-          <button className="btn" onClick={() => handleLaunchTool("blender")}>
-            Blender
-          </button>
-          <button className="btn" onClick={() => handleLaunchTool("vscode")}>
-            VS Code
-          </button>
-
-          <span style={{ color: "rgba(255,255,255,0.08)" }}>|</span>
-
           {ALL_AGENTS.map((agent) => {
             const connected = cliReady[agent];
+            const checking = agent === "gemini" && geminiStartup === "checking";
+            const checkFailed = agent === "gemini" && geminiStartup === "failed";
             return (
               <button
                 key={agent}
                 className="btn"
                 disabled={isRunning || connectingAgent !== null}
                 onClick={() => handleSetupCli(agent)}
-                title={connected ? `${AGENT_LABELS[agent]} connected`
+                title={checking ? "Checking saved Gemini connection"
+                  : checkFailed ? "Gemini connection check failed. Click to retry."
+                  : connected ? `${AGENT_LABELS[agent]} connected`
                   : agent === "claude" ? CLAUDE_PLAN_NOTICE : `Connect ${AGENT_LABELS[agent]}`}
               >
                 <span
@@ -636,7 +904,7 @@ function App() {
                     boxShadow: connected ? "0 0 6px rgba(16, 185, 129, 0.7)" : "none",
                   }}
                 />
-                {agent === connectingAgent ? `${AGENT_LABELS[agent]} connecting…` : AGENT_LABELS[agent]}
+                {agent === connectingAgent ? `${AGENT_LABELS[agent]} connecting…` : checking && !connected ? "GEMINI checking…" : AGENT_LABELS[agent]}
               </button>
             );
           })}
@@ -733,6 +1001,9 @@ function App() {
         </div>
 
         <div className="pipeline-steps">
+          <button type="button" className="btn model-settings-trigger" aria-haspopup="dialog" onClick={openModelSettings}>
+            Models
+          </button>
           <span className={`step-badge ${stepStage === "planning" ? "active" : ["coding", "deploying", "done", "error"].includes(stepStage) ? "done" : ""}`}>
             01 · Plan
           </span>
@@ -742,7 +1013,7 @@ function App() {
           </span>
           <span>→</span>
           <span
-            className={`step-badge ${stepStage === "deploying" ? "active" : stepStage === "done" ? visualReviewWarning ? "warning" : "done" : ""}`}
+            className={`step-badge ${stepStage === "deploying" ? "active" : stepStage === "done" ? reviewWarnings.length > 0 ? "warning" : "done" : ""}`}
             style={
               stepStage === "error"
                 ? { borderColor: "rgba(244, 63, 94, 0.5)", color: "#fda4af", background: "rgba(244, 63, 94, 0.1)" }
@@ -751,7 +1022,7 @@ function App() {
           >
             {stepStage === "error"
               ? "03 · Failed"
-              : stepStage === "done" && visualReviewWarning
+              : stepStage === "done" && reviewWarnings.length > 0
                 ? "03 · Review incomplete"
                 : stepStage === "done" && !deployArtifacts.some((item) => item.verified)
                   ? "03 · Saved"
@@ -759,6 +1030,71 @@ function App() {
           </span>
         </div>
       </div>
+
+      <dialog className="model-settings" ref={modelDialog} aria-labelledby="model-settings-title"
+        onClose={() => setModelsOpen(false)}>
+        <div className="model-settings-header">
+          <h2 id="model-settings-title">Models</h2>
+          <form method="dialog"><button className="btn" value="close">Done</button></form>
+        </div>
+        <div className="model-provider-tabs" role="group" aria-label="Provider">
+          {ALL_AGENTS.map((agent) => (
+            <button key={agent} type="button" aria-pressed={modelProvider === agent} onClick={() => setModelProvider(agent)}>
+              {PROVIDER_NAMES[agent]}
+            </button>
+          ))}
+        </div>
+        <fieldset className="model-settings-fields" disabled={isRunning}>
+          <div className="model-setting">
+            <label htmlFor="model-setting-model">Model</label>
+            <select id="model-setting-model" value={selectedModel} onChange={(event) => {
+              updateProviderSettings(modelProvider, { model: event.target.value, fast: false });
+            }}>
+              <option value="">Provider default</option>
+              {selectedModel && !modelChoices.some(({ value }) => value === selectedModel) && (
+                <option value={selectedModel}>{selectedModel}</option>
+              )}
+              {modelChoices.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+            </select>
+            {modelStatus && (
+              <div className="model-setting-note" role="status" title={modelLoadError ?? undefined}>
+                {modelStatus}
+                {canLoadModels && (modelLoadError || catalogForModel?.models.length === 0) && (
+                  <button type="button" className="model-setting-retry" onClick={() => setModelReload((count) => count + 1)}>Retry</button>
+                )}
+              </div>
+            )}
+          </div>
+          <div className="model-setting">
+            <label htmlFor="model-setting-effort">Reasoning</label>
+            <select id="model-setting-effort" value={providerSettings.effort} onChange={(event) => {
+              updateProviderSettings(modelProvider, { effort: parseEffort(event.target.value) ?? "auto" });
+            }}>
+              <option value="auto">Auto · Commander</option>
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+              <option value="xhigh">XHigh</option>
+            </select>
+          </div>
+          <div className="model-setting model-setting-speed">
+            <div>
+              <label htmlFor="model-setting-fast">Fast mode</label>
+              <p className="model-setting-note" id="model-fast-note">
+                {catalogForModel?.fast_available ? providerSettings.fast ? "May use more of your plan allowance." : "Off uses provider defaults."
+                  : catalogForModel ? "Unavailable for this model." : "Availability depends on the model."}
+              </p>
+            </div>
+            <button id="model-setting-fast" type="button" className="btn fast-bolt" aria-label="Fast mode"
+              aria-pressed={providerSettings.fast} aria-describedby="model-fast-note"
+              disabled={!catalogForModel?.fast_available && !providerSettings.fast}
+              onClick={() => updateProviderSettings(modelProvider, { fast: !providerSettings.fast })}>
+              <LightningIcon />
+            </button>
+          </div>
+        </fieldset>
+        {isRunning && <p className="model-setting-note">Settings can be edited after the run ends.</p>}
+      </dialog>
 
       <div className="feedback-bar">
         <label htmlFor="workspace-path">Workspace</label>
@@ -795,6 +1131,38 @@ function App() {
             Total time <strong>{formatDuration(totalSeconds)}</strong>
           </span>
         )}
+        <div className="fast-menu-anchor" ref={fastMenu}>
+          <button type="button" className="btn fast-bolt" ref={fastButton} disabled={isRunning}
+            aria-label="Fast mode options" aria-expanded={fastMenuOpen} aria-controls={fastMenuOpen ? "fast-mode-menu" : undefined}
+            data-active={hasFastEnabled} title="Fast mode" onClick={() => setFastMenuOpen((open) => !open)}>
+            <LightningIcon />
+          </button>
+          {fastMenuOpen && (
+            <div id="fast-mode-menu" className="fast-menu" role="group" aria-label="Fast mode by provider">
+              <p className="fast-menu-title">Fast mode</p>
+              {activeFastProviders.map((agent) => {
+                const config = providers[agent];
+                const choices = modelCatalogs[agent];
+                const catalog = choices?.model === config.model ? choices.catalog : undefined;
+                const available = catalog?.fast_available === true;
+                const error = modelLoadErrors[agent];
+                const unavailable = agent === "gemini" && !canLoadGeminiModels
+                  ? geminiStartup === "checking" ? "Checking connection…" : "Connect Gemini"
+                  : error ? "Could not check availability" : catalog ? "Unavailable for this model" : "Checking availability…";
+                return (
+                  <button type="button" className="btn fast-menu-option" key={agent}
+                    aria-label={`${PROVIDER_NAMES[agent]} Fast mode`} aria-pressed={config.fast}
+                    title={error || (!available ? unavailable : "May use more of your plan allowance.")}
+                    disabled={!available && !config.fast}
+                    onClick={() => updateProviderSettings(agent, { fast: !config.fast })}>
+                    <span>{PROVIDER_NAMES[agent]}{!available && !config.fast && <small>{unavailable}</small>}</span>
+                    <LightningIcon />
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
         {!isRunning ? (
           <button className="btn btn-primary mission-submit" onClick={handleStartCommand} disabled={connectingAgent !== null || pickingWorkspace}>
             Run
@@ -807,13 +1175,14 @@ function App() {
       </div>
 
       <main className="workspace-content">
-        {(deployArtifacts.length > 0 || deployErrorLog || visualReviewWarning) && (
+        {(deployArtifacts.length > 0 || deployErrorLog || reviewWarnings.length > 0) && (
           <section className="results-card" aria-labelledby="results-heading">
             <div className="results-header">
               <div>
                 <h2 id="results-heading">Workspace results</h2>
                 {assetMeta && (
                   <p className="result-meta" title={`${assetMeta.mesh_count} meshes${assetMeta.decimated ? " · decimated" : ""}`}>
+                    {assetMeta.mode === "scene" ? "Scene · " : "Game asset · "}
                     {assetMeta.triangle_count.toLocaleString("en-US")} triangles · {assetMeta.dimensions_meters.map((value) => value.toFixed(2)).join(" × ")} m
                   </p>
                 )}
@@ -839,11 +1208,9 @@ function App() {
               </ul>
             )}
             {outputDir && <p className="result-path" title={outputDir}>{outputDir}</p>}
-            {visualReviewWarning && (
-              <p className="result-warning" role="status">
-                Files saved. Visual review or rebuild could not finish. {visualReviewWarning}
-              </p>
-            )}
+            {reviewWarnings.map((warning) => (
+              <p className="result-warning" role="status" key={warning}>{warning}</p>
+            ))}
             {deployErrorLog && (
               <div className="result-error" role="alert">
                 <strong>Verification failed</strong>
@@ -866,7 +1233,7 @@ function App() {
                 }}
               >
                 {workerTasks.length > 1 && (
-                  <span className="role-tag">{AGENT_LABELS[task.agent]} · {task.assignedRole}</span>
+                  <span className="role-tag" title="Commander’s suggested reasoning level">{AGENT_LABELS[task.agent]} · {task.assignedRole}{task.effort ? ` · ${task.effort.toUpperCase()}` : ""}</span>
                 )}
                 <input
                   className="feedback-input"
