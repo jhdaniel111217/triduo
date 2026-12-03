@@ -935,6 +935,29 @@ def mesh_objects():
     return [obj for obj in bpy.context.scene.objects if obj.type == 'MESH']
 
 
+# Object types that render and export as surfaces but are not meshes yet.
+SHAPE_TYPES = {'CURVE', 'FONT', 'SURFACE', 'META'}
+
+
+def realize_geometry():
+    """Turns instances, curves, text, surfaces, and metaballs into plain meshes.
+
+    The exporters convert them anyway, so converting them first keeps the triangle
+    count, the budget, the normals pass, and the GLB in agreement.
+    """
+    scene = bpy.context.scene
+    instancers = [obj for obj in scene.objects if obj.is_instancer]
+    if instancers:
+        select_meshes(instancers)
+        bpy.ops.object.duplicates_make_real(use_base_parent=True, use_hierarchy=True)
+    shapes = [obj for obj in scene.objects if obj.type in SHAPE_TYPES]
+    if shapes:
+        select_meshes(shapes)
+        bpy.ops.object.convert(target='MESH')
+    if instancers or shapes:
+        print(f'TRIDUO_REALIZED instancers={len(instancers)} shapes={len(shapes)}', flush=True)
+
+
 def enable_mesh_editing():
     pending = [bpy.context.view_layer.layer_collection]
     while pending:
@@ -1248,6 +1271,8 @@ def main():
 
     if bpy.context.object and bpy.context.object.mode != 'OBJECT':
         bpy.ops.object.mode_set(mode='OBJECT')
+    enable_mesh_editing()
+    realize_geometry()
     objects = mesh_objects()
     if not objects:
         raise RuntimeError('The Blender scripts did not create a mesh.')
@@ -1258,7 +1283,6 @@ def main():
         scene.camera = cameras[0]
     budget = SCENE_BUDGET if scene_mode else ASSET_BUDGET
 
-    enable_mesh_editing()
     recalculate_normals(objects)
     # A scene keeps its authored layout so its camera and lights stay aimed at the subject.
     if not scene_mode:
@@ -1297,9 +1321,14 @@ def main():
         use_mesh_modifiers=True, use_mesh_modifiers_render=False
     ):
         raise RuntimeError('Blender could not export FBX.')
+    # Geometry the exporter builds on its own, such as geometry-node instances, can still add
+    # triangles. Only the budget is a hard limit; the metadata reports what the GLB holds.
     exported_triangles = glb_triangle_count(staging / 'asset.glb')
+    if exported_triangles > budget:
+        raise RuntimeError(f'The GLB contains {exported_triangles:,} triangles, over the {budget:,} budget.')
     if exported_triangles != triangles:
-        raise RuntimeError(f'The GLB contains {exported_triangles} triangles; expected {triangles}.')
+        print(f'TRIDUO_EXPORT_NOTE=The GLB holds {exported_triangles} triangles; the scene evaluated to {triangles}.', flush=True)
+        metadata['triangle_count'] = exported_triangles
     print('TRIDUO_BLENDER_BLOCK=preview', flush=True)
     if scene_mode:
         metadata['hero_render'] = render_scene_previews(staging, objects, low, high)
