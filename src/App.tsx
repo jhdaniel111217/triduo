@@ -72,6 +72,7 @@ interface DeployResult {
   asset_meta: AssetMeta | null;
   blender_sources: { path: string; contents: string; owner: number }[];
   applied_files: Record<string, string>;
+  web_preview: boolean;
 }
 
 interface RunContext {
@@ -136,6 +137,11 @@ const REVIEW_RULE =
   "Inspect all worker outputs for cross-file import mismatches, missing types, or runtime bugs. " +
   "If no changes are needed, return exactly APPROVED on a single line. Otherwise, return only complete corrected file blocks. " +
   "When correcting a worker's pending edit, return the full set of intended changes against the current on-disk file.\n" + FILE_RULE;
+const WEB_REVIEW_RULE =
+  "Review the web page Triduo built and opened in a browser. Compare the attached screenshot and the browser console with the mission. " +
+  "Check that the requested content and features are visible; the layout is polished and readable; nothing overlaps, overflows, or is cut off; " +
+  "styles, fonts, and images loaded; and the console shows no errors. Judge what the screenshot and console show, and request only changes the mission needs. " +
+  "If the page meets the mission, return exactly VISUAL_OK on a single line. Otherwise, return only corrected file blocks.\n" + FILE_RULE;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -292,10 +298,10 @@ async function mergeCorrections(tasks: WorkerTask[], corrections: string, fallba
   return tasks.map((task, index) => ({ ...task, output: merged[index][1] }));
 }
 
-function reviewApproved(reply: string): boolean {
+function reviewApproved(reply: string, token = "APPROVED"): boolean {
   const text = reply.trim();
   const body = text.match(/^```(?:text|plaintext)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i)?.[1] ?? text;
-  return /^(?:APPROVED\.?|\*\*APPROVED\.?\*\*)$/i.test(body.trim());
+  return new RegExp(`^(?:${token}\\.?|\\*\\*${token}\\.?\\*\\*)$`, "i").test(body.trim());
 }
 
 async function requestFormattedCorrection(
@@ -624,7 +630,30 @@ function App() {
     return `${revised.message} · Rebuilt with the visual correction`;
   }
 
-  async function runAutoDeploy(context: RunContext, initialTasks: WorkerTask[], operation: Operation, feedback?: string) {
+  async function reviewWebPage(context: RunContext, tasks: WorkerTask[], operation: Operation, feedback?: string) {
+    const reviewer = commander;
+    setStatus(`Web review · ${AGENT_LABELS[reviewer]} is checking the page in a browser…`);
+    const request = (retryNote = "") => invoke<string>("review_web_ui", {
+      runId: operation.id,
+      agent: reviewer,
+      workspaceDir: context.workspaceDir,
+      modelSettings: settingsFor(operation, reviewer, context.reviewEffort ?? "low"),
+      prompt: [
+        WEB_REVIEW_RULE + retryNote,
+        `[Mission]\n${context.mission}`,
+        feedback ? `[Refinement Request]\n${feedback}` : "",
+        `[Current Files]\n${JSON.stringify(tasks.map(({ agent, assignedRole, output }) => ({ agent, assignedRole, output })))}`,
+      ].filter(Boolean).join("\n\n"),
+    });
+    const reply = await request();
+    if (operation.stopped || reviewApproved(reply, "VISUAL_OK")) return null;
+    const fallbackIndex = Math.max(0, tasks.findIndex((task) => task.agent === reviewer));
+    return requestFormattedCorrection(operation, tasks, fallbackIndex, (retryNote) => retryNote ? request(retryNote) : Promise.resolve(reply));
+  }
+
+  async function runAutoDeploy(
+    context: RunContext, initialTasks: WorkerTask[], operation: Operation, feedback?: string, webReview = true,
+  ): Promise<void> {
     let tasks = initialTasks;
     for (let attempt = 0; attempt <= MAX_RETRIES && !operation.stopped; attempt += 1) {
       setStepStage("deploying");
@@ -646,6 +675,22 @@ function App() {
           } catch (error) {
             if (!operation.stopped) {
               setReviewWarnings((warnings) => [...warnings, `Visual review or rebuild incomplete. ${errorMessage(error)}`]);
+            }
+          }
+        } else if (webReview && result.web_preview) {
+          // One browser review per run; the rebuild below goes through the usual verification and repair loop.
+          try {
+            const revised = await reviewWebPage(context, tasks, operation, feedback);
+            if (operation.stopped) return;
+            if (revised) {
+              setWorkerTasks(revised);
+              setStatus("Applying the web review corrections…");
+              return runAutoDeploy(context, revised, operation, feedback, false);
+            }
+            summary = `${summary} · Web review passed`;
+          } catch (error) {
+            if (!operation.stopped) {
+              setReviewWarnings((warnings) => [...warnings, `Web review incomplete. ${errorMessage(error)}`]);
             }
           }
         }
@@ -757,6 +802,8 @@ function App() {
         "Put the shared integration contract in architecture. Triduo sends it to every worker at the start. Include relevant paths, interfaces, conventions, or fixed layout coordinates. Each worker prompt should define what that worker owns.",
         "Use depends_on only if a worker needs another assigned worker’s actual completed output as input and you cannot specify the needed information in the shared contract. Shared interfaces, shared coordinates, final assembly, and final review alone do not require a wait. Use [] whenever the worker can start from the plan. Avoid dependency cycles.",
         "For a 3D worker, request complete Blender Python code using import bpy. Coordinate units, placement, connection points, and scene ownership up front so workers can model independently whenever possible.",
+        "Triduo installs dependencies, builds, and runs each project's standard test command (npm test, cargo test, pytest, or dotnet test), and sends failures back for repair. For software, have the owning worker include focused automated tests for the core behavior.",
+        "Triduo opens a web page (an index.html, built first when package.json has a build script) in a browser and reviews a screenshot and the console. For a web project, have the owning worker include the page entry and its styling.",
         "Triduo treats Blender output that defines a camera as a cinematic scene: it keeps its layout and up to 2,000,000 triangles, and previews through that camera with the scene lighting. Output without a camera is a game asset: Triduo centers it on the floor and reduces it to 25,000 triangles. For an environment or shot, assign one worker to create the camera.",
         "Choose effort for each worker and review_effort for cross-file and visual review. Use low for routine work and quick drafts, medium for standard implementation, high for genuinely complex work, and xhigh only when the mission calls for unusually deep reasoning. Avoid raising effort across the whole run for a single hard task.",
         "Balance parallel tasks by expected completion time, accounting for the selected models and requested effort. Treat Gemini as the usual fast choice for large output and start Claude with a smaller, clearly bounded task. Give the largest or most complex task to the fastest suitable agent.",
