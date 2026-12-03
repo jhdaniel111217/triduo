@@ -160,6 +160,8 @@ pub fn capture(base: &Path, cancellation: &RunCancellation) -> Result<Capture, S
     capture.console = String::from_utf8_lossy(&output.stderr)
         .lines()
         .filter_map(|line| line.split_once(":CONSOLE").map(|(_, message)| message.trim().to_string()))
+        // Built-in browser extensions log through the same channel; only the page's messages matter.
+        .filter(|message| !message.contains("extension://"))
         .take(MAX_CONSOLE_LINES)
         .collect();
     let size = fs::metadata(&capture.screenshot)

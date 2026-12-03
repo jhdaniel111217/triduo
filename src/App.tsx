@@ -128,7 +128,7 @@ const MAX_RETRIES = 2;
 const CORRECTION_FORMAT_ERROR_PREFIX = "Invalid correction response: ";
 const FILE_RULE = [
   "Return one Markdown code block per file and leave file writes to Triduo.",
-  "Start every block with a workspace-relative path header, such as // file: src/main.ts or # file: scripts/model.py.",
+  "Start every block with a workspace-relative path header, such as // file: src/main.ts, # file: scripts/model.py, or /* file: src/styles.css */.",
   "For a new file, return its full contents. For an existing workspace file, return one or more blocks in this exact format under the path header:",
   "<<<<<<< SEARCH\nexact, unique existing lines\n=======\nreplacement lines\n>>>>>>> REPLACE",
   "Match the current on-disk source. Later SEARCH blocks can match changes from earlier blocks in the same file. Omit placeholder comments.",

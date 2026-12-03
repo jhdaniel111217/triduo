@@ -701,15 +701,18 @@ fn file_key(path: &str) -> String {
 }
 
 fn file_header(line: &str) -> Option<&str> {
-    let line = line.trim().trim_end_matches("-->").trim();
+    let line = line.trim().trim_end_matches("-->").trim_end_matches("*/").trim();
     [
         "// file:",
         "-- file:",
         "# file:",
+        "/* file:",
+        "<!-- file:",
         "// filepath:",
         "-- filepath:",
         "# filepath:",
-        "<!-- file:",
+        "/* filepath:",
+        "<!-- filepath:",
     ]
     .into_iter()
     .find_map(|prefix| line.strip_prefix(prefix))
@@ -1698,6 +1701,10 @@ fn verify_workspace_build(
                     INSTALL_TIMEOUT,
                 )?;
             }
+            // The type check misses bundler errors such as a missing stylesheet import, so the build runs too.
+            if manifest["scripts"]["build"].is_string() {
+                verify(npm_command("npm", &["run", "build"]), "npm build", BuildKind::Npm, BUILD_TIMEOUT)?;
+            }
             if exists("tsconfig.json") {
                 verify(
                     npm_command("npx", &["--no-install", "tsc", "--noEmit"]),
@@ -1705,8 +1712,6 @@ fn verify_workspace_build(
                     BuildKind::TypeScript,
                     BUILD_TIMEOUT,
                 )?;
-            } else if manifest["scripts"]["build"].is_string() {
-                verify(npm_command("npm", &["run", "build"]), "npm build", BuildKind::Npm, BUILD_TIMEOUT)?;
             }
             if has_npm_test(manifest) {
                 let mut cmd = npm_command("npm", &["test"]);
@@ -3545,6 +3550,35 @@ mod tests {
         assert_eq!(failure.check.tool, "npm test");
         assert!(failure.check.retryable);
         assert!(failure.check.log.contains("sum"), "{}", failure.check.log);
+    }
+
+    #[test]
+    fn file_headers_accept_block_comments() {
+        assert_eq!(file_header("/* file: src/index.css */"), Some("src/index.css"));
+        assert_eq!(file_header("/* filepath: styles/app.css */"), Some("styles/app.css"));
+        assert_eq!(file_header("<!-- filepath: index.html -->"), Some("index.html"));
+        assert_eq!(file_header("// file: src/main.ts"), Some("src/main.ts"));
+        let files = parse_output("gemini", "```css\n/* file: src/index.css */\nbody { margin: 0; }\n```", 0, true).unwrap();
+        assert_eq!(files[0].path, "src/index.css");
+    }
+
+    #[test]
+    fn typescript_projects_also_run_their_build() {
+        let dir = workspace();
+        fs::write(dir.0.join("tsconfig.json"), "{}").unwrap();
+        fs::write(
+            dir.0.join("package.json"),
+            r#"{"name":"sample","private":true,"scripts":{"build":"node -e \"process.exit(3)\""}}"#,
+        )
+        .unwrap();
+        // An existing node_modules folder skips npm install, keeping the test offline.
+        fs::create_dir_all(dir.0.join("node_modules")).unwrap();
+        fs::write(dir.0.join("main.ts"), "export {};\n").unwrap();
+        let file = GeneratedFile { path: "main.ts".into(), contents: "export {};\n".into(), language: "ts".into(), owner: 0 };
+        let Err(failure) = verify_workspace_build(&dir.0, &[&file], &RunCancellation::default()) else {
+            panic!("the failing build passed verification");
+        };
+        assert_eq!(failure.check.tool, "npm build");
     }
 
     // Opens a real headless browser; run with `cargo test -- --ignored`.
