@@ -3319,6 +3319,105 @@ fn prune_benchmark_reports(reports: &Path, root: &Path, keep: usize) -> Result<u
     Ok(removed)
 }
 
+/// A program Triduo uses to build or check a kind of project.
+#[derive(Serialize)]
+struct Prerequisite {
+    id: &'static str,
+    label: &'static str,
+    /// What kind of project needs it, in plain words.
+    needed_for: &'static str,
+    found: bool,
+    /// The installed version, or where it was found.
+    detail: String,
+    install_url: &'static str,
+}
+
+/// The first of `names` found in a PATH folder.
+fn find_on_path(names: &[&str]) -> Option<PathBuf> {
+    let path = env::var_os("PATH").unwrap_or_default();
+    env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .find(|candidate| candidate.is_file())
+}
+
+/// The first line a program prints for `--version`, waiting at most a few seconds.
+fn program_version(mut command: Command) -> Option<String> {
+    command.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command.spawn().ok()?;
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() < Duration::from_secs(5) => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                return None;
+            }
+        }
+    }
+    let mut output = String::new();
+    child.stdout.take()?.read_to_string(&mut output).ok()?;
+    output.lines().map(str::trim).find(|line| !line.is_empty()).map(|line| line.chars().take(60).collect())
+}
+
+/// Checks the programs Triduo needs, so a missing one is reported before a run instead of in the middle of it.
+#[tauri::command]
+async fn check_prerequisites() -> Result<Vec<Prerequisite>, String> {
+    tokio::task::spawn_blocking(|| {
+        let blender = find_blender_executable();
+        let node = find_on_path(&["node.exe", "node"]);
+        let npm = find_on_path(&["npm.cmd", "npm"]);
+        let browser = web_preview::find_browser();
+        let python = find_on_path(&["python.exe", "python3.exe", "py.exe", "python3"])
+            .filter(|path| !path.to_string_lossy().to_ascii_lowercase().contains(r"microsoft\windowsapps"));
+        let cargo = find_on_path(&["cargo.exe", "cargo"]);
+        let dotnet = find_on_path(&["dotnet.exe", "dotnet"]);
+        let version_or_path = |path: &Option<PathBuf>| match path {
+            Some(path) => program_version(Command::new(path)).unwrap_or_else(|| path.display().to_string()),
+            None => String::new(),
+        };
+        let blender_detail = blender.as_ref().map(|path| {
+            path.parent().and_then(Path::file_name).map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string())
+        }).unwrap_or_default();
+        vec![
+            Prerequisite {
+                id: "blender", label: "Blender", needed_for: "3D models and scenes",
+                found: blender.is_some(), detail: blender_detail, install_url: "https://www.blender.org/download/",
+            },
+            Prerequisite {
+                id: "node", label: "Node.js", needed_for: "web apps with a build step, React, and Node servers",
+                found: node.is_some() && npm.is_some(), detail: version_or_path(&node), install_url: "https://nodejs.org/en/download",
+            },
+            Prerequisite {
+                id: "browser", label: "Microsoft Edge or Google Chrome", needed_for: "checking web pages with a screenshot",
+                found: browser.is_some(), detail: browser.map(|path| path.display().to_string()).unwrap_or_default(),
+                install_url: "https://www.microsoft.com/edge/download",
+            },
+            Prerequisite {
+                id: "python", label: "Python", needed_for: "Python apps and their tests",
+                found: python.is_some(), detail: version_or_path(&python), install_url: "https://www.python.org/downloads/",
+            },
+            Prerequisite {
+                id: "cargo", label: "Rust", needed_for: "Rust apps and their tests",
+                found: cargo.is_some(), detail: version_or_path(&cargo), install_url: "https://rustup.rs/",
+            },
+            Prerequisite {
+                id: "dotnet", label: ".NET SDK", needed_for: "C# apps and their tests",
+                found: dotnet.is_some(), detail: version_or_path(&dotnet), install_url: "https://dotnet.microsoft.com/download",
+            },
+        ]
+    })
+    .await
+    .map_err(|err| format!("Cannot check installed programs: {err}"))
+}
+
 /// Keeps the project folders of the newest `keep` benchmark runs and deletes older ones; returns how many were deleted.
 #[tauri::command]
 async fn prune_benchmark_outputs(app: tauri::AppHandle, keep: usize) -> Result<usize, String> {
@@ -3734,6 +3833,7 @@ pub fn run() {
         .manage(DeploymentLock::default())
         .manage(ActiveRuns::default())
         .invoke_handler(tauri::generate_handler![
+            check_prerequisites,
             prune_benchmark_outputs,
             auto_deploy_outputs,
             critique_3d_render,

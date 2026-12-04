@@ -922,3 +922,48 @@ body {
   border-radius: 7px;
   font: inherit;
 }
+
+/* Programs Triduo uses, and which are missing. */
+.model-settings-trigger.setup-missing {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fcd34d;
+}
+
+.setup-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.setup-list li {
+  display: grid;
+  grid-template-columns: 22px 1fr auto;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  background: var(--bg-root);
+}
+
+.setup-list li div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.setup-list small {
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.setup-mark {
+  font-weight: 700;
+  text-align: center;
+}
+
+.setup-found .setup-mark { color: #34d399; }
+.setup-absent .setup-mark { color: #f87171; }
+.setup-absent { border-color: rgba(248, 113, 113, 0.35) !important; }

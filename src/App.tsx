@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { join } from "@tauri-apps/api/path";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import "./App.css";
 
 type AgentType = "gemini" | "chatgpt" | "claude";
@@ -140,6 +141,8 @@ interface BenchmarkCase {
   title: string;
   prompt: string;
   expect: { tests?: boolean; web?: boolean; mode?: "asset" | "scene"; eevee?: boolean };
+  /** Programs the case cannot pass without. */
+  needs: Prerequisite["id"][];
 }
 
 interface BenchmarkResult {
@@ -184,6 +187,7 @@ const BENCHMARK_CASES: BenchmarkCase[] = [
       "Users add income and expense entries with an amount, category, and date, see the running balance and a per-category breakdown, " +
       "delete entries, and keep their data in localStorage. Use a clean, responsive layout.",
     expect: { web: true },
+    needs: ["browser"],
   },
   {
     id: "react-kanban",
@@ -192,6 +196,7 @@ const BENCHMARK_CASES: BenchmarkCase[] = [
       "and delete cards, move cards between columns, and the board persists in localStorage. Keep the board logic in pure functions " +
       "and cover it with Vitest tests that run with npm test.",
     expect: { tests: true, web: true },
+    needs: ["node", "browser"],
   },
   {
     id: "node-api",
@@ -200,6 +205,7 @@ const BENCHMARK_CASES: BenchmarkCase[] = [
       "reading, updating, and deleting notes as JSON, validates input with clear 400 errors, returns 404 for unknown notes, and keeps notes in memory. " +
       "Export the server factory and cover every route with node:test tests that run with npm test.",
     expect: { tests: true },
+    needs: ["node"],
   },
   {
     id: "blender-turret",
@@ -207,6 +213,7 @@ const BENCHMARK_CASES: BenchmarkCase[] = [
     prompt: "Create a low-poly sci-fi gun turret game asset in Blender Python: a sturdy rotating base, an armored head with twin barrels, " +
       "vents and panel details, and simple materials in gunmetal and orange accents. It is a single game asset, so do not add a camera or lights.",
     expect: { mode: "asset" },
+    needs: ["blender"],
   },
   {
     id: "blender-cabin",
@@ -215,6 +222,7 @@ const BENCHMARK_CASES: BenchmarkCase[] = [
       "a wooden dock, pine trees, rocks along the shore, water, warm light from the windows, and a dusk sky. " +
       "Add a hero camera that frames the cabin across the water.",
     expect: { mode: "scene", eevee: true },
+    needs: ["blender"],
   },
 ];
 
@@ -296,6 +304,32 @@ const AGENT_LABELS: Record<AgentType, string> = {
 const ALL_AGENTS: AgentType[] = ["gemini", "chatgpt", "claude"];
 const PROVIDER_SETTINGS_KEY = "triduo.provider-settings";
 const PURPOSE_KEY = "triduo.purpose";
+
+/** A program Triduo uses to build or check a kind of project, as check_prerequisites reports it. */
+interface Prerequisite {
+  id: "blender" | "node" | "browser" | "python" | "cargo" | "dotnet";
+  label: string;
+  needed_for: string;
+  found: boolean;
+  detail: string;
+  install_url: string;
+}
+
+/** Programs most projects use; a missing one shows on the Setup button. */
+const CORE_PREREQUISITES: Prerequisite["id"][] = ["blender", "node", "browser"];
+
+/** Which programs a request will likely need, read from its words. A guess, so the user can still run without them. */
+function prerequisitesFor(text: string): Prerequisite["id"][] {
+  const words = text.toLowerCase();
+  const needs: Prerequisite["id"][] = [];
+  if (/blender|블렌더|\b3d\b|3d\s*모델|모델링|에셋|\bassets?\b|\bscene\b|장면|\bmesh/.test(words)) needs.push("blender");
+  if (/react|vite|next\.?js|\bnpm\b|node\.?js|\bnode\b|typescript|타입스크립트|express|\bvue\b|svelte|angular|노드/.test(words)) needs.push("node");
+  if (/\bweb\b|website|웹|html|landing|랜딩|\bpage\b|페이지|사이트|react|\bvue\b|svelte|dashboard|대시보드/.test(words)) needs.push("browser");
+  if (/python|파이썬|flask|django|fastapi|pytest/.test(words)) needs.push("python");
+  if (/\brust\b|러스트|\bcargo\b/.test(words)) needs.push("cargo");
+  if (/c#|\.net\b|dotnet|닷넷|asp\.net/.test(words)) needs.push("dotnet");
+  return needs;
+}
 
 /** What a Blender result is for. It sets the triangle limits and how much detail the agents aim for. */
 type Purpose = "mobile" | "game" | "film";
@@ -658,6 +692,12 @@ function App() {
   const [totalSeconds, setTotalSeconds] = useState<number | null>(null);
   const [copiedAgent, setCopiedAgent] = useState<number | null>(null);
   const benchmarkDialog = useRef<HTMLDialogElement>(null);
+  const setupDialog = useRef<HTMLDialogElement>(null);
+  const [prerequisites, setPrerequisites] = useState<Prerequisite[] | null>(null);
+  const [checkingSetup, setCheckingSetup] = useState(false);
+  /** Programs a run is about to need but cannot find, and how to go on without them. */
+  const [setupPrompt, setSetupPrompt] = useState<{ missing: Prerequisite[]; proceed: () => void } | null>(null);
+  const missingCore = (prerequisites ?? []).filter(({ id, found }) => !found && CORE_PREREQUISITES.includes(id));
   const [benchmarkSelection, setBenchmarkSelection] = useState<Record<string, boolean>>(
     () => Object.fromEntries(BENCHMARK_CASES.map(({ id }) => [id, true])),
   );
@@ -813,6 +853,11 @@ function App() {
     setModelsOpen(true);
     modelDialog.current?.showModal();
   }
+
+  // A missing Blender or Node.js shows on the Setup button as soon as Triduo opens.
+  useEffect(() => {
+    invoke<Prerequisite[]>("check_prerequisites").then(setPrerequisites).catch(() => {});
+  }, []);
 
   useEffect(() => {
     try { localStorage.setItem(PURPOSE_KEY, purposeChoice); } catch {
@@ -1159,7 +1204,48 @@ function App() {
     }
   }
 
-  async function handleStartCommand() {
+  async function checkSetup() {
+    setCheckingSetup(true);
+    try {
+      const found = await invoke<Prerequisite[]>("check_prerequisites");
+      setPrerequisites(found);
+      return found;
+    } catch (error) {
+      setStatus(`Could not check installed programs · ${errorMessage(error)}`);
+      return null;
+    } finally {
+      setCheckingSetup(false);
+    }
+  }
+
+  function openSetup() {
+    setSetupPrompt(null);
+    setupDialog.current?.showModal();
+    void checkSetup();
+  }
+
+  /**
+   * Checks again for the programs a run needs, right before it starts, so a missing Blender or Node.js
+   * is reported now instead of after the agents spent minutes writing code. Returns true to go on.
+   */
+  async function setupReady(needs: Prerequisite["id"][], proceed: () => void) {
+    if (needs.length === 0) return true;
+    const found = await checkSetup();
+    const missing = (found ?? []).filter(({ id, found: installed }) => needs.includes(id) && !installed);
+    if (missing.length === 0) return true;
+    setSetupPrompt({ missing, proceed });
+    setupDialog.current?.showModal();
+    return false;
+  }
+
+  function continueWithoutSetup() {
+    const proceed = setupPrompt?.proceed;
+    setupDialog.current?.close();
+    setSetupPrompt(null);
+    proceed?.();
+  }
+
+  async function handleStartCommand(skipSetupCheck = false) {
     if (activeOperation.current || connectingAgent || pickingWorkspace) return;
     const goal = mission.trim();
     if (!goal) {
@@ -1170,6 +1256,7 @@ function App() {
       setStatus("Select at least one agent to implement the task.");
       return;
     }
+    if (!skipSetupCheck && !await setupReady(prerequisitesFor(goal), () => void handleStartCommand(true))) return;
     await runMission(goal, workspacePath.trim() || null, missionPurpose);
   }
 
@@ -1303,13 +1390,17 @@ function App() {
   }
 
   /** Runs the selected cases one after another in fresh workspaces and saves a report after each one. */
-  async function runBenchmark() {
+  async function runBenchmark(skipSetupCheck = false) {
     if (activeOperation.current || benchmarking || connectingAgent || pickingWorkspace) return;
     const cases = BENCHMARK_CASES.filter(({ id }) => benchmarkSelection[id]);
     if (cases.length === 0) return;
     if (participants.length === 0) {
       setStatus("Select at least one agent to implement the task.");
       return;
+    }
+    if (!skipSetupCheck) {
+      const needs = [...new Set(cases.flatMap((test) => test.needs))];
+      if (!await setupReady(needs, () => void runBenchmark(true))) return;
     }
     const startedAt = new Date();
     const report: BenchmarkReport = {
@@ -1561,6 +1652,10 @@ function App() {
           <button type="button" className="btn model-settings-trigger" aria-haspopup="dialog" onClick={openModelSettings}>
             Models
           </button>
+          <button type="button" className={`btn model-settings-trigger${missingCore.length ? " setup-missing" : ""}`} aria-haspopup="dialog"
+            onClick={openSetup} title={missingCore.length ? `Not installed: ${missingCore.map(({ label }) => label).join(", ")}` : "Programs Triduo uses"}>
+            {missingCore.length ? `Setup · ${missingCore.length} missing` : "Setup"}
+          </button>
           <button type="button" className="btn model-settings-trigger" aria-haspopup="dialog" onClick={openBenchmark}>
             {benchmarking ? `Benchmark ${benchmarkStep} · running` : "Benchmark"}
           </button>
@@ -1654,6 +1749,48 @@ function App() {
           </div>
         </fieldset>
         {isRunning && <p className="model-setting-note">Settings can be edited after the run ends.</p>}
+      </dialog>
+
+      <dialog className="model-settings setup" ref={setupDialog} aria-labelledby="setup-title" onClose={() => setSetupPrompt(null)}>
+        <div className="model-settings-header">
+          <h2 id="setup-title">{setupPrompt ? "Missing programs" : "Setup"}</h2>
+          <div className="benchmark-actions">
+            <button type="button" className="btn" disabled={checkingSetup} onClick={() => void checkSetup().then((found) => {
+              // Once everything the run needs is installed, the run goes on by itself.
+              if (setupPrompt && found && setupPrompt.missing.every(({ id }) => found.find((item) => item.id === id)?.found)) continueWithoutSetup();
+            })}>
+              {checkingSetup ? "Checking…" : "Check again"}
+            </button>
+            <form method="dialog"><button className="btn" value="close">{setupPrompt ? "Cancel" : "Done"}</button></form>
+          </div>
+        </div>
+        <p className="model-setting-note">
+          {setupPrompt
+            ? "This task needs programs that are not installed, so it would fail after the agents write the code. Install them, then select Check again."
+            : "Triduo uses these programs to build and check what the agents make. Install only the ones for the kinds of projects you build."}
+        </p>
+        <ul className="setup-list">
+          {(setupPrompt?.missing ?? prerequisites ?? []).map((item) => (
+            <li key={item.id} className={item.found ? "setup-found" : "setup-absent"}>
+              <span className="setup-mark" aria-hidden="true">{item.found ? "✓" : "✕"}</span>
+              <div>
+                <strong>{item.label}</strong>
+                <small>For {item.needed_for}{item.found && item.detail ? ` · ${item.detail}` : item.found ? "" : " · Not installed"}</small>
+              </div>
+              {!item.found && (
+                <button type="button" className="btn" onClick={() => void openUrl(item.install_url).catch((error) => setStatus(errorMessage(error)))}>
+                  Install
+                </button>
+              )}
+            </li>
+          ))}
+          {!setupPrompt && !prerequisites && <li className="setup-found"><small>Checking installed programs…</small></li>}
+        </ul>
+        {setupPrompt && (
+          <div className="benchmark-run">
+            <button type="button" className="btn" onClick={continueWithoutSetup}>Run anyway</button>
+          </div>
+        )}
       </dialog>
 
       <dialog className="model-settings benchmark" ref={benchmarkDialog} aria-labelledby="benchmark-title">
@@ -1837,7 +1974,7 @@ function App() {
           )}
         </div>
         {!isRunning ? (
-          <button className="btn btn-primary mission-submit" onClick={handleStartCommand} disabled={connectingAgent !== null || pickingWorkspace}>
+          <button className="btn btn-primary mission-submit" onClick={() => void handleStartCommand()} disabled={connectingAgent !== null || pickingWorkspace}>
             Run
           </button>
         ) : (
