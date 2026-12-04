@@ -1113,6 +1113,18 @@ def configure_workbench(scene):
     shading.show_shadows = False
 
 
+def volume_only(obj):
+    """True for a mesh that only holds volume materials, such as a fog box, which workbench draws as a solid block."""
+    materials = [slot.material for slot in obj.material_slots if slot.material]
+    if not materials:
+        return False
+    for material in materials:
+        outputs = [node for node in material.node_tree.nodes if node.type == 'OUTPUT_MATERIAL'] if material.node_tree else []
+        if not any(node.inputs['Volume'].is_linked and not node.inputs['Surface'].is_linked for node in outputs):
+            return False
+    return True
+
+
 def preview_camera(scene):
     camera = bpy.data.cameras.new('Triduo Preview Camera')
     camera.type = 'ORTHO'
@@ -1239,8 +1251,19 @@ def render_scene_previews(staging, objects, low, high):
         hero_render = 'workbench'
     tiles.append(hero_pixels)
 
+    # The same shot in flat gray: darkness, fog, and glare in the hero render can hide plain boxes,
+    # blank facades, and dead ends that the camera still sees. Workbench draws fog boxes as solid
+    # blocks and blurs with the camera's depth of field, so both are turned off for this tile.
+    fog = [obj for obj in objects if not obj.hide_render and volume_only(obj)]
+    for obj in fog:
+        obj.hide_render = True
+    scene.camera.data.dof.use_dof = False
+    camera_pixels = array('f', [0.0]) * (width * height * 4)
+    render_tile(scene, staging / 'view_camera_solid.png', camera_pixels)
+    tiles.append(camera_pixels)
+
     focus_low, focus_high, backdrop = focus_bounds(objects, low, high)
-    print(f'TRIDUO_PREVIEW_FOCUS={focus_low} {focus_high} hidden={[obj.name for obj in backdrop]}', flush=True)
+    print(f'TRIDUO_PREVIEW_FOCUS={focus_low} {focus_high} hidden={[obj.name for obj in backdrop + fog]}', flush=True)
     for obj in backdrop:
         obj.hide_render = True
     center = (Vector(focus_low) + Vector(focus_high)) * 0.5
@@ -1248,13 +1271,12 @@ def render_scene_previews(staging, objects, low, high):
     view_camera = preview_camera(scene)
     view_camera.data.clip_start = scene_diameter * 0.001
     view_camera.data.clip_end = scene_diameter * 10
-    for name, direction in [('front', (0, -1, 0)), ('iso', (1, -1, 0.82))]:
-        view_camera.location = center + Vector(direction).normalized() * (scene_diameter * 2)
-        view_camera.rotation_euler = (center - view_camera.location).to_track_quat('-Z', 'Y').to_euler()
-        frame_ortho(view_camera, focus_low, focus_high, width / height)
-        pixels = array('f', [0.0]) * (width * height * 4)
-        render_tile(scene, staging / f'view_{name}.png', pixels)
-        tiles.append(pixels)
+    view_camera.location = center + Vector((1, -1, 0.82)).normalized() * (scene_diameter * 2)
+    view_camera.rotation_euler = (center - view_camera.location).to_track_quat('-Z', 'Y').to_euler()
+    frame_ortho(view_camera, focus_low, focus_high, width / height)
+    overview_pixels = array('f', [0.0]) * (width * height * 4)
+    render_tile(scene, staging / 'view_iso.png', overview_pixels)
+    tiles.append(overview_pixels)
     save_sheet(staging, tiles, width, height)
     return hero_render
 
@@ -3254,9 +3276,13 @@ async fn critique_3d_render(
             .is_ok_and(|meta| meta.is_scene());
         let inspection = if is_scene {
             "Inspect the attached three-panel render of the requested scene. From left to right: the final shot through the scene's own camera, \
-             rendered with its lighting, materials, and color management; then a front view and a 3/4 view, both untextured and framed on the main subject. \
+             rendered with its lighting, materials, and color management; then the same camera shot in flat gray without lighting or fog, \
+             which shows the shapes the final shot may hide in darkness or haze; then an untextured 3/4 overview framed on the main subject. \
              Check the final shot for composition, lighting readability, and whether the requested subjects are in frame. \
-             Check the structural views for floating parts, buried doors, bridges or stairs ending at blank walls or cutting through terrain, and overlapping roofs. \
+             Check the gray camera shot for what the viewer actually sees: buildings or props left as plain boxes, blank facades, \
+             an empty or abruptly cut-off background, and walls that close the view where the mission implies depth. \
+             Check the overview for floating parts, buried doors, bridges or stairs ending at blank walls or cutting through terrain, and overlapping roofs. \
+             Request changes for defects and for detail that falls clearly short of the mission, not for matters of taste. \
              If the scene meets the mission, reply ONLY with VISUAL_OK."
         } else {
             "Inspect the attached 3-view render (Front, Side, 3/4, from left to right) against the requested 3D asset. \

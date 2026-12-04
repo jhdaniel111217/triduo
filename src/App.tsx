@@ -550,6 +550,7 @@ function App() {
   );
   const [benchmarking, setBenchmarking] = useState(false);
   const [benchmarkCurrent, setBenchmarkCurrent] = useState<string | null>(null);
+  const [benchmarkQueue, setBenchmarkQueue] = useState<string[]>([]);
   const [benchmarkRun, setBenchmarkRun] = useState<BenchmarkReport | null>(null);
   const [benchmarkHistory, setBenchmarkHistory] = useState<BenchmarkReport[]>([]);
   const benchmarkStopped = useRef(false);
@@ -560,6 +561,7 @@ function App() {
   const participants = commanderSelfWork ? [commander, ...otherWorkers] : otherWorkers;
   const canCrossReview = participants.length >= 2;
   const hasStarted = isRunning || totalSeconds !== null;
+  const benchmarkStep = `${Math.max(1, benchmarkQueue.indexOf(benchmarkCurrent ?? "") + 1)}/${benchmarkQueue.length}`;
 
   function handleSelectCommander(nextCommander: AgentType) {
     setCommander(nextCommander);
@@ -1025,6 +1027,10 @@ function App() {
         "Triduo installs dependencies, builds, and runs each project's standard test command (npm test, cargo test, pytest, or dotnet test), and sends failures back for repair. For software, have the owning worker include focused automated tests for the core behavior.",
         "Triduo opens a web page (an index.html, built first when package.json has a build script) in a browser and reviews a screenshot and the console. For a web project, have the owning worker include the page entry and its styling.",
         "Triduo treats Blender output that defines a camera as a cinematic scene: it keeps its layout and up to 2,000,000 triangles, and previews through that camera with the scene lighting. Output without a camera is a game asset: Triduo centers it on the floor and reduces it to 25,000 triangles. For an environment or shot, assign one worker to create the camera.",
+        "For a Blender scene, ask each worker for production-level detail in what the camera sees: facades with windows, frames, trims, and fixtures rather than plain boxes; " +
+          "a filled background so the view does not end at a blank wall or empty space; procedural node materials with surface variation such as brick, tile, wood grain, wear, and grime instead of flat colors; " +
+          "and set dressing that tells the mission's story. Spend detail where the camera looks and keep distant fill simple but not blank. " +
+          "Triduo's visual review checks the camera view in flat gray, so plain shapes hidden by darkness or fog will be sent back.",
         "Choose effort for each worker and review_effort for cross-file and visual review. Use low for routine work and quick drafts, medium for standard implementation, high for genuinely complex work, and xhigh only when the mission calls for unusually deep reasoning. Avoid raising effort across the whole run for a single hard task.",
         "Balance parallel tasks by expected completion time, accounting for the selected models and requested effort. Treat Gemini as the usual fast choice for large output and start Claude with a smaller, clearly bounded task. Give the largest or most complex task to the fastest suitable agent.",
       ].filter(Boolean).join("\n");
@@ -1129,6 +1135,7 @@ function App() {
       results: [],
     };
     benchmarkStopped.current = false;
+    setBenchmarkQueue(cases.map(({ id }) => id));
     setBenchmarking(true);
     setBenchmarkRun(report);
     try {
@@ -1362,7 +1369,7 @@ function App() {
             Models
           </button>
           <button type="button" className="btn model-settings-trigger" aria-haspopup="dialog" onClick={openBenchmark}>
-            {benchmarking ? "Benchmark · running" : "Benchmark"}
+            {benchmarking ? `Benchmark ${benchmarkStep} · running` : "Benchmark"}
           </button>
           <span className={`step-badge ${stepStage === "planning" ? "active" : ["coding", "deploying", "done", "error"].includes(stepStage) ? "done" : ""}`}>
             01 · Plan
@@ -1483,7 +1490,7 @@ function App() {
           {benchmarking ? (
             <>
               <span role="status">
-                Running {BENCHMARK_CASES.find(({ id }) => id === benchmarkCurrent)?.title ?? "…"} · {status}
+                Running {benchmarkStep} · {BENCHMARK_CASES.find(({ id }) => id === benchmarkCurrent)?.title ?? "…"} · {status}
               </span>
               <button type="button" className="btn" onClick={handleStop}>Stop</button>
             </>
