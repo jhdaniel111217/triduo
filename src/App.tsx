@@ -490,6 +490,26 @@ function reviewApproved(reply: string, token = "APPROVED"): boolean {
   return new RegExp(`^(?:${token}\\.?|\\*\\*${token}\\.?\\*\\*)$`, "i").test(body.trim());
 }
 
+function lastErrorLine(log: string | null) {
+  const lines = (log ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  return (lines[lines.length - 1] ?? "").slice(0, 300);
+}
+
+/** Asks the agent that wrote the failing file to fix a verification error. */
+function repairRequest(
+  operation: Operation, context: { mission: string; workspaceDir: string | null }, tasks: WorkerTask[], task: WorkerTask, result: DeployResult,
+) {
+  return (retryNote = "") => requestAgent(
+    operation, task.agent,
+    `Fix the reported verification error. ${FILE_RULE}\nReturn the changed file blocks only. If the entire output was malformed, regenerate every file block for the affected task.${retryNote}`,
+    [context.mission, result.failed_file ? `[Affected File]\n${result.failed_file}` : "", `[Verification Error]\n${result.error_log}`]
+      .filter(Boolean).join("\n\n"),
+    context.workspaceDir,
+    JSON.stringify(tasks.map(({ agent, assignedRole, output }) => ({ agent, assignedRole, output }))),
+    task.effort ?? "medium",
+  );
+}
+
 async function requestFormattedCorrection(
   operation: Operation,
   tasks: WorkerTask[],
@@ -838,13 +858,37 @@ function App() {
     if (!file) throw new Error("Visual review did not identify an existing Blender script.");
 
     const correction = `${revision.slice(0, fenceEnd + 1)}# file: ${file.path}\n${body.slice(header?.[0].length ?? 0)}`;
-    const revisedTasks = await mergeCorrections(tasks, correction, file.owner);
+    let revisedTasks = await mergeCorrections(tasks, correction, file.owner);
     if (operation.stopped) return "";
     setStatus("Rebuilding the Blender asset with the visual correction…");
-    const revised = await deploy(operation, context, revisedTasks, true);
-    if (revised.success) context.appliedFiles = revised.applied_files;
+    let revised = await deploy(operation, context, revisedTasks, true);
     if (operation.stopped) return "";
-    if (!revised.success) throw new Error(revised.error_log || revised.message);
+    // A correction that does not build gets one repair from its author. If that fails too, the
+    // previous build, which already passed verification, stays in place.
+    if (!revised.success && revised.error_log) {
+      const repairIndex = revised.failed_output_index ?? file.owner;
+      const task = revisedTasks[repairIndex];
+      if (task) {
+        context.report.repairs += 1;
+        context.report.buildNotes.push(`Visual correction repair (round ${round}): ${lastErrorLine(revised.error_log)}`);
+        enterPhase(context.report, "repair");
+        setStatus(`Repairing the visual correction · ${AGENT_LABELS[task.agent]} is addressing the build error…`);
+        revisedTasks = await requestFormattedCorrection(
+          operation, revisedTasks, repairIndex, repairRequest(operation, context, revisedTasks, task, revised),
+        );
+        if (operation.stopped) return "";
+        enterPhase(context.report, "visual");
+        setStatus("Rebuilding the Blender asset with the repaired visual correction…");
+        revised = await deploy(operation, context, revisedTasks, true);
+        if (operation.stopped) return "";
+      }
+    }
+    if (!revised.success) {
+      context.report.visualReview = "unresolved";
+      context.report.reviewNotes.push(`Visual round ${round}: the correction did not build (${lastErrorLine(revised.error_log) || revised.message}); kept the previous build`);
+      return `${result.message} · The visual correction did not build, so the previous verified build was kept`;
+    }
+    context.appliedFiles = revised.applied_files;
     setWorkerTasks(revisedTasks);
     setDeployArtifacts(revised.artifacts);
     setAssetMeta(revised.asset_meta);
@@ -961,21 +1005,12 @@ function App() {
       }
 
       report.repairs += 1;
-      const errorLines = result.error_log.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
       report.buildNotes.push(`Repair ${attempt + 1}${result.failed_file ? ` (${result.failed_file})` : ""}: ` +
-        `${result.message} · ${(errorLines[errorLines.length - 1] ?? "").slice(0, 300)}`);
+        `${result.message} · ${lastErrorLine(result.error_log)}`);
       enterPhase(report, "repair");
       setStepStage("coding");
       setStatus(`Repair ${attempt + 1}/${MAX_RETRIES} · ${AGENT_LABELS[task.agent]} is addressing verification errors…`);
-      const requestRepair = (retryNote = "") => requestAgent(
-        operation, task.agent,
-        `Fix the reported verification error. ${FILE_RULE}\nReturn the changed file blocks only. If the entire output was malformed, regenerate every file block for the affected task.${retryNote}`,
-        [context.mission, result.failed_file ? `[Affected File]\n${result.failed_file}` : "", `[Verification Error]\n${result.error_log}`]
-          .filter(Boolean).join("\n\n"),
-        context.workspaceDir,
-        JSON.stringify(tasks.map(({ agent, assignedRole, output }) => ({ agent, assignedRole, output }))),
-        task.effort ?? "medium",
-      );
+      const requestRepair = repairRequest(operation, context, tasks, task, result);
       if (result.message === "Invalid generated output") {
         const correction = await requestRepair();
         if (operation.stopped) return;
