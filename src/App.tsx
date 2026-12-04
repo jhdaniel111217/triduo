@@ -54,6 +54,8 @@ interface GeneratedArtifact {
 interface AssetMeta {
   mode: "asset" | "scene";
   hero_render?: "eevee" | "workbench";
+  /** What the result was built for. */
+  purpose?: Purpose;
   /** Median display brightness of a scene's final shot, 0 to 1. */
   hero_brightness?: number;
   /** Share of the final shot's pixels that are near black, 0 to 1. */
@@ -109,6 +111,8 @@ interface RunContext {
   workspaceDir: string | null;
   appliedFiles: Record<string, string>;
   reviewEffort?: ReasoningEffort;
+  /** What a Blender result is for; it sets the triangle limits. */
+  purpose: Purpose;
   report: RunReport;
   /** Benchmark runs leave the finished project closed instead of opening it. */
   quiet?: boolean;
@@ -291,6 +295,48 @@ const AGENT_LABELS: Record<AgentType, string> = {
 
 const ALL_AGENTS: AgentType[] = ["gemini", "chatgpt", "claude"];
 const PROVIDER_SETTINGS_KEY = "triduo.provider-settings";
+const PURPOSE_KEY = "triduo.purpose";
+
+/** What a Blender result is for. It sets the triangle limits and how much detail the agents aim for. */
+type Purpose = "mobile" | "game" | "film";
+type PurposeChoice = Purpose | "auto";
+
+const PURPOSES: Record<Purpose, { label: string; description: string; asset: number; scene: number; guidance: string }> = {
+  mobile: {
+    label: "Roblox & mobile games",
+    description: "Kept light so it runs well on phones.",
+    asset: 10_000,
+    scene: 500_000,
+    guidance: "The user builds for Roblox and mobile games: keep shapes simple and readable at small sizes, use few materials, and prefer simple procedural colors to heavy node trees.",
+  },
+  game: {
+    label: "PC & console games",
+    description: "Balanced detail for Unity, Unreal, and other game engines.",
+    asset: 25_000,
+    scene: 2_000_000,
+    guidance: "The user builds for PC and console games: real-time friendly detail, clean silhouettes, and materials that export well.",
+  },
+  film: {
+    label: "Film & still images",
+    description: "As much detail as rendering allows. Too heavy for most games.",
+    asset: 500_000,
+    scene: 5_000_000,
+    guidance: "The user builds for film and still renders: add fine bevels, surface detail, and rich procedural materials where the camera looks.",
+  },
+};
+
+/** Reads what the result is for from words in the request; null when it names no platform or medium. */
+function detectPurpose(text: string): Purpose | null {
+  const words = text.toLowerCase();
+  if (/roblox|로블록스|mobile|모바일|스마트폰|휴대폰|폰\s*게임/.test(words)) return "mobile";
+  if (/unity|유니티|unreal|언리얼|godot|고도\s*엔진|steam|스팀|console|콘솔|pc\s*게임/.test(words)) return "game";
+  if (/\bfilm\b|\bmovie|cinematic|시네마틱|영상|렌더링|렌더용|still image|일러스트|포스터|poster|wallpaper|배경화면/.test(words)) return "film";
+  return null;
+}
+
+function parsePurposeChoice(value: unknown): PurposeChoice {
+  return value === "mobile" || value === "game" || value === "film" ? value : "auto";
+}
 const PROVIDER_NAMES: Record<AgentType, string> = { gemini: "Gemini", chatgpt: "ChatGPT", claude: "Claude" };
 
 function loadProviderSettings(): AllProviderSettings {
@@ -559,6 +605,11 @@ function LightningIcon() {
 
 function App() {
   const [mission, setMission] = useState("");
+  const [purposeChoice, setPurposeChoice] = useState<PurposeChoice>(() => {
+    try { return parsePurposeChoice(localStorage.getItem(PURPOSE_KEY)); } catch { return "auto"; }
+  });
+  const detectedPurpose = detectPurpose(mission);
+  const missionPurpose: Purpose = purposeChoice === "auto" ? detectedPurpose ?? "game" : purposeChoice;
   const [workspacePath, setWorkspacePath] = useState("");
   const [pickingWorkspace, setPickingWorkspace] = useState(false);
   const [cliReady, setCliReady] = useState<Record<AgentType, boolean>>({
@@ -753,6 +804,12 @@ function App() {
   }
 
   useEffect(() => {
+    try { localStorage.setItem(PURPOSE_KEY, purposeChoice); } catch {
+      // Keep the choice for this window.
+    }
+  }, [purposeChoice]);
+
+  useEffect(() => {
     try { localStorage.setItem(PROVIDER_SETTINGS_KEY, JSON.stringify(providers)); } catch {
       // Keep the selection active in this window.
     }
@@ -818,6 +875,7 @@ function App() {
       appliedFiles: context.appliedFiles,
       visualRevision,
       openTools: false,
+      purpose: context.purpose,
     });
   }
 
@@ -1080,13 +1138,14 @@ function App() {
       setStatus("Select at least one agent to implement the task.");
       return;
     }
-    await runMission(goal, workspacePath.trim() || null);
+    await runMission(goal, workspacePath.trim() || null, missionPurpose);
   }
 
   /** Plans, builds, verifies, and reviews one mission, and reports what happened. */
-  async function runMission(goal: string, workspaceDir: string | null, quiet = false): Promise<RunReport> {
+  async function runMission(goal: string, workspaceDir: string | null, purpose: Purpose, quiet = false): Promise<RunReport> {
     const report = newRunReport();
-    const context: RunContext = { mission: goal, workspaceDir, appliedFiles: {}, report, quiet };
+    const context: RunContext = { mission: goal, workspaceDir, appliedFiles: {}, purpose, report, quiet };
+    const limits = PURPOSES[purpose];
     lastContext.current = context;
     const operation = startOperation("planning");
     enterPhase(report, "plan");
@@ -1115,9 +1174,11 @@ function App() {
         "For a 3D worker, request complete Blender Python code using import bpy. Coordinate units, placement, connection points, and scene ownership up front so workers can model independently whenever possible.",
         "Triduo installs dependencies, builds, and runs each project's standard test command (npm test, cargo test, pytest, or dotnet test), and sends failures back for repair. For software, have the owning worker include focused automated tests for the core behavior.",
         "Triduo opens a web page (an index.html, built first when package.json has a build script) in a browser and reviews a screenshot and the console. For a web project, have the owning worker include the page entry and its styling.",
-        "Triduo treats Blender output that defines a camera as a cinematic scene: it keeps its layout and up to 2,000,000 triangles, and previews through that camera with the scene lighting. Output without a camera is a game asset: Triduo centers it on the floor and reduces it to 25,000 triangles. For an environment or shot, assign one worker to create the camera.",
+        `Triduo treats Blender output that defines a camera as a cinematic scene: it keeps its layout and up to ${limits.scene.toLocaleString("en-US")} triangles, and previews through that camera with the scene lighting. ` +
+          `Output without a camera is a single asset: Triduo centers it on the floor and reduces it to ${limits.asset.toLocaleString("en-US")} triangles. For an environment or shot, assign one worker to create the camera.`,
+        `${limits.guidance} Pass this purpose and the triangle limits to every 3D worker.`,
         "The triangle limit is shared by every Blender script in the run. Above it, Triduo decimates every mesh evenly, which blurs the hero subject along with the fill. " +
-          "For a scene, aim for about 1,000,000 triangles in total: give each worker an explicit share in its prompt, spend most of it where the camera looks, " +
+          `For a scene, aim for about ${(limits.scene / 2).toLocaleString("en-US")} triangles in total: give each worker an explicit share in its prompt, spend most of it where the camera looks, ` +
           "and keep repeated fill such as trees, rocks, and grass low-poly or instanced from one low-poly source.",
         "For a Blender scene, ask each worker for production-level detail in what the camera sees: facades with windows, frames, trims, and fixtures rather than plain boxes; " +
           "a filled background so the view does not end at a blank wall or empty space; procedural node materials with surface variation such as brick, tile, wood grain, wear, and grime instead of flat colors; " +
@@ -1236,7 +1297,8 @@ function App() {
         setBenchmarkCurrent(test.id);
         setMission(test.prompt);
         const started = performance.now();
-        const run = await runMission(test.prompt, null, true);
+        // Every case runs with the same limits, so scores stay comparable between benchmarks.
+        const run = await runMission(test.prompt, null, "game", true);
         report.results = [...report.results, benchmarkResult(test, run, (performance.now() - started) / 1000)];
         setBenchmarkRun({ ...report });
         await saveBenchmark(report);
@@ -1695,6 +1757,16 @@ function App() {
             }
           }}
         />
+        <label className="purpose-picker" title={PURPOSES[missionPurpose].description}>
+          <span>For</span>
+          <select value={purposeChoice} disabled={isRunning} aria-label="What is it for?"
+            onChange={(event) => setPurposeChoice(parsePurposeChoice(event.target.value))}>
+            <option value="auto">Auto · {PURPOSES[detectedPurpose ?? "game"].label}</option>
+            {(Object.keys(PURPOSES) as Purpose[]).map((purpose) => (
+              <option key={purpose} value={purpose}>{PURPOSES[purpose].label}</option>
+            ))}
+          </select>
+        </label>
         {totalSeconds !== null && (
           <span className="run-timer">
             Total time <strong>{formatDuration(totalSeconds)}</strong>
@@ -1750,9 +1822,10 @@ function App() {
               <div>
                 <h2 id="results-heading">Workspace results</h2>
                 {assetMeta && (
-                  <p className="result-meta" title={`${assetMeta.mesh_count} meshes${assetMeta.decimated ? " · decimated" : ""}`}>
-                    {assetMeta.mode === "scene" ? "Scene · " : "Game asset · "}
-                    {assetMeta.triangle_count.toLocaleString("en-US")} triangles · {assetMeta.dimensions_meters.map((value) => value.toFixed(2)).join(" × ")} m
+                  <p className="result-meta" title={`${assetMeta.triangle_count.toLocaleString("en-US")} triangles · ${assetMeta.mesh_count} meshes`}>
+                    {assetMeta.mode === "scene" ? "Scene" : "Single asset"} for {PURPOSES[assetMeta.purpose ?? "game"]?.label ?? PURPOSES.game.label}
+                    {" · "}{assetMeta.dimensions_meters.map((value) => value.toFixed(2)).join(" × ")} m
+                    {assetMeta.decimated && " · Simplified to fit this use"}
                   </p>
                 )}
               </div>

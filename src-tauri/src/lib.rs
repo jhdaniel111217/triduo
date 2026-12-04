@@ -31,8 +31,44 @@ const CORRECTION_FORMAT_ERROR_PREFIX: &str = "Invalid correction response: ";
 const CONTEXT_LIMIT: usize = 12_000;
 const WALK_LIMIT: usize = 1_200;
 const DIAGNOSTIC_LIMIT: usize = 1_500;
-const TRIANGLE_BUDGET: u64 = 25_000;
-const SCENE_TRIANGLE_BUDGET: u64 = 2_000_000;
+/// What the Blender output is for. It sets the triangle limits: a single game asset and a camera-framed scene.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Purpose {
+    /// Roblox and mobile games: light enough for phones.
+    Mobile,
+    /// PC and console games such as Unity and Unreal projects.
+    #[default]
+    Game,
+    /// Film, renders, and stills, where only render time limits the detail.
+    Film,
+}
+
+impl Purpose {
+    fn parse(value: Option<&str>) -> Self {
+        match value.unwrap_or_default() {
+            "mobile" => Self::Mobile,
+            "film" => Self::Film,
+            _ => Self::Game,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Mobile => "mobile",
+            Self::Game => "game",
+            Self::Film => "film",
+        }
+    }
+
+    /// Triangle limits for a single asset and for a scene.
+    fn budgets(self) -> (u64, u64) {
+        match self {
+            Self::Mobile => (10_000, 500_000),
+            Self::Game => (25_000, 2_000_000),
+            Self::Film => (500_000, 5_000_000),
+        }
+    }
+}
 const PREVIEW_FILE: &str = "preview_sheet.png";
 const ASSET_FILES: [(&str, &str); 5] = [
     ("asset.glb", "glb"),
@@ -125,6 +161,9 @@ pub struct AssetMeta {
     /// How the hero tile of a scene preview was rendered: "eevee" or "workbench".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hero_render: Option<String>,
+    /// What the output was built for: "mobile", "game", or "film".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
     /// Median display brightness of a scene's final shot, 0 to 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hero_brightness: Option<f64>,
@@ -159,12 +198,9 @@ impl AssetMeta {
         ))
     }
 
-    fn triangle_budget(&self) -> u64 {
-        if self.is_scene() {
-            SCENE_TRIANGLE_BUDGET
-        } else {
-            TRIANGLE_BUDGET
-        }
+    fn triangle_budget(&self, purpose: Purpose) -> u64 {
+        let (asset, scene) = purpose.budgets();
+        if self.is_scene() { scene } else { asset }
     }
 }
 
@@ -948,6 +984,7 @@ fn merge_output_files(
 
 const BLENDER_BUILD_SCRIPT: &str = r#"import json
 import math
+import os
 import struct
 import sys
 from array import array
@@ -958,8 +995,10 @@ from mathutils import Matrix, Vector
 
 # Game assets stay within a real-time budget. A scene that defines a camera is a
 # cinematic environment, which keeps its authored detail up to a safety cap.
-ASSET_BUDGET = 25000
-SCENE_BUDGET = 2000000
+# Triduo sets both from what the user builds for: mobile, game, or film.
+ASSET_BUDGET = int(os.environ.get('TRIDUO_ASSET_BUDGET', '25000'))
+SCENE_BUDGET = int(os.environ.get('TRIDUO_SCENE_BUDGET', '2000000'))
+PURPOSE = os.environ.get('TRIDUO_PURPOSE', 'game')
 
 
 def mesh_objects():
@@ -1428,6 +1467,7 @@ def main():
     units = scene.unit_settings.scale_length
     metadata = {
         'mode': 'scene' if scene_mode else 'asset',
+        'purpose': PURPOSE,
         'triangle_count': triangles,
         'decimated': decimated,
         'dimensions_meters': [(hi - lo) * units for lo, hi in zip(low, high)],
@@ -2376,6 +2416,7 @@ fn build_blender_asset(
     exe: &Path,
     files: &[GeneratedFile],
     revision: Option<&GeneratedFile>,
+    purpose: Purpose,
     cancellation: &RunCancellation,
 ) -> Result<AssetMeta, BlenderFailure> {
     let local_failure = |log| BlenderFailure {
@@ -2387,8 +2428,12 @@ fn build_blender_asset(
     let wrapper = staged.0.join("_build_and_export.py");
     fs::write(&wrapper, BLENDER_BUILD_SCRIPT)
         .map_err(|err| local_failure(format!("Cannot write Blender build script: {err}")))?;
+    let (asset_budget, scene_budget) = purpose.budgets();
     let mut cmd = Command::new(exe);
     cmd.current_dir(base)
+        .env("TRIDUO_ASSET_BUDGET", asset_budget.to_string())
+        .env("TRIDUO_SCENE_BUDGET", scene_budget.to_string())
+        .env("TRIDUO_PURPOSE", purpose.name())
         .args([
             "--background",
             "--factory-startup",
@@ -2427,7 +2472,7 @@ fn build_blender_asset(
         .map_err(|err| local_failure(format!("Invalid Blender asset metadata: {err}")))?;
     if !matches!(metadata.mode.as_str(), "asset" | "scene")
         || metadata.triangle_count == 0
-        || metadata.triangle_count > metadata.triangle_budget()
+        || metadata.triangle_count > metadata.triangle_budget(purpose)
         || metadata.mesh_count == 0
         || metadata
             .dimensions_meters
@@ -2528,6 +2573,7 @@ fn deploy_to_workspace(
     outputs: &[(String, String)],
     applied_files: HashMap<String, String>,
     visual_revision: bool,
+    purpose: Purpose,
     cancellation: &RunCancellation,
 ) -> DeployResult {
     let mut result = DeployResult::new(base);
@@ -2780,7 +2826,7 @@ fn deploy_to_workspace(
                 outputs,
             );
         };
-        match build_blender_asset(base, &exe, &blender_files, revision, cancellation) {
+        match build_blender_asset(base, &exe, &blender_files, revision, purpose, cancellation) {
             Ok(metadata) => result.asset_meta = Some(metadata),
             Err(failure) => {
                 let file = failure
@@ -2860,7 +2906,9 @@ async fn auto_deploy_outputs(
     applied_files: Option<HashMap<String, String>>,
     visual_revision: Option<bool>,
     open_tools: Option<bool>,
+    purpose: Option<String>,
 ) -> Result<DeployResult, String> {
+    let purpose = Purpose::parse(purpose.as_deref());
     let cancellation = app.state::<ActiveRuns>().cancellation(&run_id)?;
     tokio::task::spawn_blocking(move || {
         let lock = app.state::<DeploymentLock>();
@@ -2878,6 +2926,7 @@ async fn auto_deploy_outputs(
             &outputs,
             applied_files.unwrap_or_default(),
             visual_revision.unwrap_or(false),
+            purpose,
             &cancellation,
         );
         if result.success && !cancellation.is_canceled() && open_tools.unwrap_or(true) {
@@ -3741,7 +3790,7 @@ mod tests {
         let cancellation = RunCancellation::default();
         cancellation.0.store(true, Ordering::Release);
         let outputs = [("gemini".into(), "```text\n# file: sample.txt\ntext\n```".into())];
-        let result = deploy_to_workspace(&dir.0, &outputs, HashMap::new(), false, &cancellation);
+        let result = deploy_to_workspace(&dir.0, &outputs, HashMap::new(), false, Purpose::Game, &cancellation);
         assert_eq!(result.message, RUN_STOPPED);
         assert!(!dir.0.join("sample.txt").exists());
     }
@@ -3837,7 +3886,7 @@ mod tests {
         fs::write(root.join("first.txt"), "old\n").unwrap();
         fs::write(root.join("second.txt"), "original\n").unwrap();
         let cancellation = RunCancellation::default();
-        let initial = deploy_to_workspace(root, &[first.clone(), invalid], HashMap::new(), false, &cancellation);
+        let initial = deploy_to_workspace(root, &[first.clone(), invalid], HashMap::new(), false, Purpose::Game, &cancellation);
         assert_eq!(initial.failed_output_index, Some(1));
         assert_eq!(fs::read_to_string(root.join("first.txt")).unwrap(), "new\n");
         assert_eq!(
@@ -3845,7 +3894,7 @@ mod tests {
             "original\n"
         );
         let corrected = ("claude".into(), "```text\n# file: second.txt\n<<<<<<< SEARCH\noriginal\n=======\ncorrected\n>>>>>>> REPLACE\n```".into());
-        let retry = deploy_to_workspace(root, &[first, corrected], initial.applied_files, false, &cancellation);
+        let retry = deploy_to_workspace(root, &[first, corrected], initial.applied_files, false, Purpose::Game, &cancellation);
         assert!(retry.success, "{:?}", retry.error_log);
         assert_eq!(
             fs::read_to_string(root.join("second.txt")).unwrap(),
