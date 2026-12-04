@@ -376,11 +376,15 @@ const REVIEW_RULE =
   "Inspect all worker outputs for cross-file import mismatches, missing types, or runtime bugs. " +
   "If no changes are needed, return exactly APPROVED on a single line. Otherwise, return only complete corrected file blocks. " +
   "When correcting a worker's pending edit, return the full set of intended changes against the current on-disk file.\n" + FILE_RULE;
-const WEB_REVIEW_RULE =
+const WEB_REVIEW_CHECKS =
   "Review the web page Triduo built and opened in a browser. Compare the attached screenshot and the browser console with the mission. " +
   "Check that the requested content and features are visible; the layout is polished and readable; nothing overlaps, overflows, or is cut off; " +
   "styles, fonts, and images loaded; and the console shows no errors. Judge what the screenshot and console show, and request only changes the mission needs. " +
-  "If the page meets the mission, return exactly VISUAL_OK on a single line. Otherwise, return only corrected file blocks.\n" + FILE_RULE;
+  "If the page meets the mission, return exactly VISUAL_OK on a single line.";
+const WEB_REVIEW_RULE = `${WEB_REVIEW_CHECKS} Otherwise, return only corrected file blocks.\n${FILE_RULE}`;
+/** The last round only judges the corrected page, so every correction is checked once more. */
+const WEB_FINAL_RULE = `${WEB_REVIEW_CHECKS} This is the final check of a page that was already corrected, so do not write code. ` +
+  "Otherwise reply with ONE line that starts with CHANGES: and names the remaining problems in one sentence.";
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -552,6 +556,13 @@ function blenderOnly(tasks: WorkerTask[]) {
     .map((match) => match[1].replace(/^[`"]|[`"]$/g, "")));
   return paths.length > 0 && paths.every((path) => path.toLowerCase().endsWith(".py"))
     && tasks.some(({ output }) => /^[ \t]*(?:import bpy\b|from bpy\b)/m.test(output));
+}
+
+/** Paths named in file headers of outputs that a correction changed. */
+function changedFiles(before: WorkerTask[], after: WorkerTask[]) {
+  const header = /^[ \t]*(?:#|\/\/|\/\*|--|<!--)[ \t]*file(?:path)?:[ \t]*([^\s*]+)/gm;
+  return [...new Set(after.flatMap((task, index) => task.output === before[index]?.output
+    ? [] : [...task.output.matchAll(header)].map((match) => match[1])))].slice(0, 6);
 }
 
 function lastErrorLine(log: string | null) {
@@ -976,18 +987,26 @@ function App() {
     return `${revised.message} · Rebuilt with the visual correction (not re-checked)`;
   }
 
-  async function reviewWebPage(context: RunContext, tasks: WorkerTask[], operation: Operation, feedback?: string, recheck = false) {
+  /**
+   * Screenshots the page and asks the commander to judge it. Returns null when it passes, corrected tasks
+   * for a correction, or, on the final check, the remaining problems as text.
+   */
+  async function reviewWebPage(
+    context: RunContext, tasks: WorkerTask[], operation: Operation, feedback?: string, recheck = false, finalCheck = false,
+  ): Promise<WorkerTask[] | string | null> {
     const reviewer = commander;
-    setStatus(recheck
-      ? `Web review · ${AGENT_LABELS[reviewer]} is re-checking the corrected page…`
-      : `Web review · ${AGENT_LABELS[reviewer]} is checking the page in a browser…`);
+    setStatus(finalCheck
+      ? `Web review · ${AGENT_LABELS[reviewer]} is making the final check of the corrected page…`
+      : recheck
+        ? `Web review · ${AGENT_LABELS[reviewer]} is re-checking the corrected page…`
+        : `Web review · ${AGENT_LABELS[reviewer]} is checking the page in a browser…`);
     const request = (retryNote = "") => invoke<string>("review_web_ui", {
       runId: operation.id,
       agent: reviewer,
       workspaceDir: context.workspaceDir,
       modelSettings: settingsFor(operation, reviewer, context.reviewEffort ?? "low"),
       prompt: [
-        WEB_REVIEW_RULE + retryNote,
+        (finalCheck ? WEB_FINAL_RULE : WEB_REVIEW_RULE) + retryNote,
         `[Mission]\n${context.mission}`,
         feedback ? `[Refinement Request]\n${feedback}` : "",
         `[Current Files]\n${JSON.stringify(tasks.map(({ agent, assignedRole, output }) => ({ agent, assignedRole, output })))}`,
@@ -995,6 +1014,10 @@ function App() {
     });
     const reply = await request();
     if (operation.stopped || reviewApproved(reply, "VISUAL_OK")) return null;
+    if (finalCheck) {
+      const line = reply.split(/\r?\n/).map((text) => text.trim()).find((text) => text && !text.startsWith("```"));
+      return (line ?? "The reviewer did not approve the corrected page.").replace(/^CHANGES:\s*/i, "").slice(0, 400);
+    }
     const fallbackIndex = Math.max(0, tasks.findIndex((task) => task.agent === reviewer));
     return requestFormattedCorrection(operation, tasks, fallbackIndex, (retryNote) => retryNote ? request(retryNote) : Promise.resolve(reply));
   }
@@ -1040,17 +1063,26 @@ function App() {
           // screenshots the corrected page, so a fix that breaks the layout is caught too.
           enterPhase(report, "visual");
           const recheck = webReviewsLeft < REVIEW_ROUNDS;
+          const finalCheck = recheck && webReviewsLeft === 1;
+          const round = REVIEW_ROUNDS - webReviewsLeft + 1;
           try {
-            const revised = await reviewWebPage(context, tasks, operation, feedback, recheck);
+            const revised = await reviewWebPage(context, tasks, operation, feedback, recheck, finalCheck);
             if (operation.stopped) return;
-            if (revised) {
+            if (typeof revised === "string") {
+              report.webReview = "unresolved";
+              report.reviewNotes.push(`Web round ${round}: still asked for ${revised}`);
+              summary = `${summary} · Web review still asked for changes: ${revised}`;
+            } else if (revised) {
               report.webReview = "corrected";
+              report.reviewNotes.push(`Web round ${round}: corrected ${changedFiles(tasks, revised).join(", ") || "the page"}`);
               setWorkerTasks(revised);
               setStatus("Applying the web review corrections…");
               return runAutoDeploy(context, revised, operation, feedback, webReviewsLeft - 1);
+            } else {
+              report.webReview = "passed";
+              report.reviewNotes.push(`Web round ${round}: approved`);
+              summary = `${summary} · Web review passed${recheck ? " after correction" : ""}`;
             }
-            report.webReview = "passed";
-            summary = `${summary} · Web review passed${recheck ? " after correction" : ""}`;
           } catch (error) {
             if (!operation.stopped) {
               report.webReview = "failed";

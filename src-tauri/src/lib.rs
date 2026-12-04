@@ -1527,6 +1527,10 @@ def main():
     original_count, _, _ = metrics(objects)
     decimated = enforce_budget(objects, original_count, budget)
     if decimated and not scene_mode:
+        # Collapse decimation recomputes slightly differently once the mesh moves, so the reduced
+        # geometry is fixed in place before the asset is centered on the floor again.
+        select_meshes(objects)
+        bpy.ops.object.convert(target='MESH')
         _, low, high = metrics(objects)
         align_to_floor(objects, low, high)
     triangles, low, high = metrics(objects)
@@ -4108,5 +4112,45 @@ mod tests {
         assert!(capture.image.starts_with(b"\x89PNG"));
         assert!(capture.console.iter().any(|line| line.contains("preview-check-error")), "{:?}", capture.console);
         fs::copy(&capture.screenshot, env::temp_dir().join("triduo-web-capture-check.png")).unwrap();
+    }
+
+    /// Builds one fixture script with the real Blender build script.
+    fn build_fixture(name: &str, contents: &str, purpose: Purpose) -> AssetMeta {
+        let exe = find_blender_executable().expect("Blender is not installed");
+        let dir = workspace();
+        let file = GeneratedFile {
+            path: format!("scripts/{name}.py"),
+            contents: contents.into(),
+            language: "python".into(),
+            owner: 0,
+        };
+        fs::create_dir_all(dir.0.join("scripts")).unwrap();
+        fs::write(dir.0.join(&file.path), &file.contents).unwrap();
+        assert_eq!(blender_guard(contents), None, "{name} was blocked");
+        build_blender_asset(&dir.0, &exe, &[file], None, purpose, &RunCancellation::default())
+            .unwrap_or_else(|failure| panic!("{name} failed to build:\n{}", failure.log))
+    }
+
+    // Scripts that once broke the Blender build. Runs Blender; run with `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn blender_regression_fixtures_build() {
+        let meta = build_fixture("curves_text_instances", include_str!("../fixtures/blender/curves_text_instances.py"), Purpose::Game);
+        assert!(meta.is_scene() && meta.triangle_count > 0);
+
+        let meta = build_fixture("node_sockets", include_str!("../fixtures/blender/node_sockets.py"), Purpose::Game);
+        assert_eq!(meta.mode, "asset");
+
+        let meta = build_fixture("repeated_fill_fog", include_str!("../fixtures/blender/repeated_fill_fog.py"), Purpose::Game);
+        assert!(meta.mesh_count < 30, "48 trees should merge by area, got {} meshes", meta.mesh_count);
+        assert_eq!(meta.hero_render.as_deref(), Some("eevee"));
+        assert!(meta.darkness_note().is_none(), "a sunlit scene measured dark: {:?}", meta.hero_brightness);
+
+        let meta = build_fixture("dense_asset", include_str!("../fixtures/blender/dense_asset.py"), Purpose::Mobile);
+        assert!(meta.decimated && meta.triangle_count <= Purpose::Mobile.budgets().0, "{} triangles", meta.triangle_count);
+        assert_eq!(meta.purpose.as_deref(), Some("mobile"));
+
+        let meta = build_fixture("dark_scene", include_str!("../fixtures/blender/dark_scene.py"), Purpose::Film);
+        assert!(meta.darkness_note().is_some(), "the night scene was not flagged: {:?}", meta.hero_brightness);
     }
 }
