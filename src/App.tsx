@@ -76,7 +76,8 @@ interface DeployResult {
   tests: string[];
 }
 
-type ReviewOutcome = "passed" | "corrected" | "failed" | "skipped";
+/** "unresolved": the final check still asked for changes after the last correction. */
+type ReviewOutcome = "passed" | "corrected" | "unresolved" | "failed" | "skipped";
 
 /** What happened during one run, collected for the benchmark. */
 interface RunReport {
@@ -86,6 +87,8 @@ interface RunReport {
   testSuites: number;
   webReview: ReviewOutcome;
   visualReview: ReviewOutcome;
+  /** What each review round asked to change, so a failed review can be read afterwards. */
+  reviewNotes: string[];
   warnings: string[];
   assetMeta: AssetMeta | null;
   outputDir: string;
@@ -105,7 +108,7 @@ interface RunContext {
 
 function newRunReport(): RunReport {
   return {
-    phases: {}, repairs: 0, testSuites: 0, webReview: "skipped", visualReview: "skipped",
+    phases: {}, repairs: 0, testSuites: 0, webReview: "skipped", visualReview: "skipped", reviewNotes: [],
     warnings: [], assetMeta: null, outputDir: "", outcome: "failed",
   };
 }
@@ -138,6 +141,7 @@ interface BenchmarkResult {
   testSuites: number;
   webReview: ReviewOutcome;
   visualReview: ReviewOutcome;
+  reviewNotes?: string[];
   repairs: number;
   warnings: string[];
   triangles: number | null;
@@ -207,7 +211,9 @@ const REVIEW_ROUNDS = 3;
 /** A review counts only once a reviewer approved what was actually built; a last correction nobody re-checked does not. */
 function reviewMiss(name: string, outcome: ReviewOutcome) {
   if (outcome === "passed") return null;
-  return outcome === "corrected" ? `${name} corrected but not confirmed` : `${name} ${outcome}`;
+  if (outcome === "corrected") return `${name} corrected but not confirmed`;
+  if (outcome === "unresolved") return `${name} still asked for changes`;
+  return `${name} ${outcome}`;
 }
 
 /** Lists the pass rules a run missed; an empty list means the case passed. */
@@ -243,6 +249,7 @@ function benchmarkResult(test: BenchmarkCase, report: RunReport, seconds: number
     testSuites: report.testSuites,
     webReview: report.webReview,
     visualReview: report.visualReview,
+    reviewNotes: report.reviewNotes,
     repairs: report.repairs,
     warnings: report.warnings,
     triangles: report.assetMeta?.triangle_count ?? null,
@@ -777,10 +784,15 @@ function App() {
     const sources = result.blender_sources;
     const owner = tasks[sources[0].owner];
     const recheck = roundsLeft < REVIEW_ROUNDS;
+    // The last round only judges the corrected build, so every rebuild is checked once more.
+    const finalCheck = recheck && roundsLeft === 1;
+    const round = REVIEW_ROUNDS - roundsLeft + 1;
     enterPhase(context.report, "visual");
-    setStatus(recheck
-      ? `Visual review · ${AGENT_LABELS[owner.agent]} is re-checking the corrected Blender views…`
-      : `Visual review · ${AGENT_LABELS[owner.agent]} is checking the three Blender views…`);
+    setStatus(finalCheck
+      ? `Visual review · ${AGENT_LABELS[owner.agent]} is making the final check of the corrected Blender views…`
+      : recheck
+        ? `Visual review · ${AGENT_LABELS[owner.agent]} is re-checking the corrected Blender views…`
+        : `Visual review · ${AGENT_LABELS[owner.agent]} is checking the three Blender views…`);
     const previewPath = await join(result.output_dir, "preview_sheet.png");
     if (operation.stopped) return "";
     const revision = await invoke<string | null>("critique_3d_render", {
@@ -794,12 +806,22 @@ function App() {
       previewPath,
       assetMetaJson: JSON.stringify(result.asset_meta),
       bpyCode: sources.map(({ path, contents }) => `# file: ${path}\n${contents}`).join("\n\n"),
+      finalCheck,
     });
     if (operation.stopped) return "";
     if (revision === null) {
       context.report.visualReview = "passed";
+      context.report.reviewNotes.push(`Visual round ${round}: approved`);
       return `${result.message} · Visual review passed${recheck ? " after correction" : ""}`;
     }
+    if (finalCheck) {
+      const note = revision.replace(/^CHANGES:\s*/, "");
+      context.report.visualReview = "unresolved";
+      context.report.reviewNotes.push(`Visual round ${round}: still asked for ${note}`);
+      return `${result.message} · Visual review still asked for changes: ${note}`;
+    }
+    const reason = revision.match(/^[ \t]*#[ \t]*review:[ \t]*(.+)$/im)?.[1].trim() ?? "changes without a stated reason";
+    context.report.reviewNotes.push(`Visual round ${round}: corrected ${reason}`);
 
     const fenceEnd = revision.indexOf("\n");
     const body = revision.slice(fenceEnd + 1).trimStart();
@@ -1544,7 +1566,7 @@ function App() {
                             )}
                           </td>
                           <td>{result.testSuites || "—"}</td>
-                          <td>{review === "skipped" ? "—" : review}</td>
+                          <td title={result.reviewNotes?.join("\n") || undefined}>{review === "skipped" ? "—" : review}</td>
                           <td>{result.repairs}</td>
                           <td>
                             {result.outputDir && (
