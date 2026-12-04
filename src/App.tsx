@@ -56,6 +56,8 @@ interface AssetMeta {
   hero_render?: "eevee" | "workbench";
   triangle_count: number;
   decimated: boolean;
+  /** The triangle count before Triduo reduced the geometry to the budget. */
+  source_triangle_count?: number;
   dimensions_meters: [number, number, number];
   mesh_count: number;
 }
@@ -89,6 +91,8 @@ interface RunReport {
   visualReview: ReviewOutcome;
   /** What each review round asked to change, so a failed review can be read afterwards. */
   reviewNotes: string[];
+  /** Why each repair was needed, and whether the geometry had to be reduced. */
+  buildNotes: string[];
   warnings: string[];
   assetMeta: AssetMeta | null;
   outputDir: string;
@@ -108,7 +112,7 @@ interface RunContext {
 
 function newRunReport(): RunReport {
   return {
-    phases: {}, repairs: 0, testSuites: 0, webReview: "skipped", visualReview: "skipped", reviewNotes: [],
+    phases: {}, repairs: 0, testSuites: 0, webReview: "skipped", visualReview: "skipped", reviewNotes: [], buildNotes: [],
     warnings: [], assetMeta: null, outputDir: "", outcome: "failed",
   };
 }
@@ -142,6 +146,7 @@ interface BenchmarkResult {
   webReview: ReviewOutcome;
   visualReview: ReviewOutcome;
   reviewNotes?: string[];
+  buildNotes?: string[];
   repairs: number;
   warnings: string[];
   triangles: number | null;
@@ -250,6 +255,7 @@ function benchmarkResult(test: BenchmarkCase, report: RunReport, seconds: number
     webReview: report.webReview,
     visualReview: report.visualReview,
     reviewNotes: report.reviewNotes,
+    buildNotes: report.buildNotes,
     repairs: report.repairs,
     warnings: report.warnings,
     triangles: report.assetMeta?.triangle_count ?? null,
@@ -895,6 +901,11 @@ function App() {
       if (result.success) {
         let summary = result.message;
         report.testSuites = result.tests.length;
+        const meta = result.asset_meta;
+        if (meta?.decimated) {
+          report.buildNotes.push(`Reduced to ${meta.triangle_count.toLocaleString("en-US")} triangles` +
+            (meta.source_triangle_count ? ` from ${meta.source_triangle_count.toLocaleString("en-US")}` : ""));
+        }
         if (result.asset_meta && result.blender_sources.length) {
           try {
             summary = await critiqueAsset(context, tasks, result, operation, feedback);
@@ -950,6 +961,9 @@ function App() {
       }
 
       report.repairs += 1;
+      const errorLines = result.error_log.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+      report.buildNotes.push(`Repair ${attempt + 1}${result.failed_file ? ` (${result.failed_file})` : ""}: ` +
+        `${result.message} · ${(errorLines[errorLines.length - 1] ?? "").slice(0, 300)}`);
       enterPhase(report, "repair");
       setStepStage("coding");
       setStatus(`Repair ${attempt + 1}/${MAX_RETRIES} · ${AGENT_LABELS[task.agent]} is addressing verification errors…`);
@@ -1049,6 +1063,9 @@ function App() {
         "Triduo installs dependencies, builds, and runs each project's standard test command (npm test, cargo test, pytest, or dotnet test), and sends failures back for repair. For software, have the owning worker include focused automated tests for the core behavior.",
         "Triduo opens a web page (an index.html, built first when package.json has a build script) in a browser and reviews a screenshot and the console. For a web project, have the owning worker include the page entry and its styling.",
         "Triduo treats Blender output that defines a camera as a cinematic scene: it keeps its layout and up to 2,000,000 triangles, and previews through that camera with the scene lighting. Output without a camera is a game asset: Triduo centers it on the floor and reduces it to 25,000 triangles. For an environment or shot, assign one worker to create the camera.",
+        "The triangle limit is shared by every Blender script in the run. Above it, Triduo decimates every mesh evenly, which blurs the hero subject along with the fill. " +
+          "For a scene, aim for about 1,000,000 triangles in total: give each worker an explicit share in its prompt, spend most of it where the camera looks, " +
+          "and keep repeated fill such as trees, rocks, and grass low-poly or instanced from one low-poly source.",
         "For a Blender scene, ask each worker for production-level detail in what the camera sees: facades with windows, frames, trims, and fixtures rather than plain boxes; " +
           "a filled background so the view does not end at a blank wall or empty space; procedural node materials with surface variation such as brick, tile, wood grain, wear, and grime instead of flat colors; " +
           "and set dressing that tells the mission's story. Spend detail where the camera looks and keep distant fill simple but not blank. " +
@@ -1567,7 +1584,10 @@ function App() {
                           </td>
                           <td>{result.testSuites || "—"}</td>
                           <td title={result.reviewNotes?.join("\n") || undefined}>{review === "skipped" ? "—" : review}</td>
-                          <td>{result.repairs}</td>
+                          <td title={result.buildNotes?.join("\n") || undefined}>
+                            {result.repairs}
+                            {result.buildNotes?.some((note) => note.startsWith("Reduced")) && <small>decimated</small>}
+                          </td>
                           <td>
                             {result.outputDir && (
                               <button type="button" className="model-setting-retry" onClick={() => void openFolder(result.outputDir)}>Open</button>

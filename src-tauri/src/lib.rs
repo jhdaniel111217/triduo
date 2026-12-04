@@ -117,6 +117,9 @@ pub struct AssetMeta {
     pub mode: String,
     pub triangle_count: u64,
     pub decimated: bool,
+    /// The triangle count before decimation, when the geometry had to be reduced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_triangle_count: Option<u64>,
     pub dimensions_meters: [f64; 3],
     pub mesh_count: u64,
     /// How the hero tile of a scene preview was rendered: "eevee" or "workbench".
@@ -1389,6 +1392,8 @@ def main():
         'dimensions_meters': [(hi - lo) * units for lo, hi in zip(low, high)],
         'mesh_count': len(objects),
     }
+    if decimated:
+        metadata['source_triangle_count'] = original_count
     if 'FINISHED' not in bpy.ops.wm.save_as_mainfile(filepath=str(staging / 'asset.blend')):
         raise RuntimeError('Blender could not save the normalized blend file.')
     if 'FINISHED' not in bpy.ops.export_scene.gltf(
