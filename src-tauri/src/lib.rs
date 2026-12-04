@@ -125,7 +125,18 @@ pub struct AssetMeta {
     /// How the hero tile of a scene preview was rendered: "eevee" or "workbench".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hero_render: Option<String>,
+    /// Median display brightness of a scene's final shot, 0 to 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hero_brightness: Option<f64>,
+    /// Share of the final shot's pixels that are near black, 0 to 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hero_dark_share: Option<f64>,
 }
+
+/// A final shot darker than this median brightness, or with this share of near-black pixels, hides its subjects.
+/// Measured on earlier scenes: readable dusk and night shots stayed at 0.14 or above and 18% or below.
+const DARK_SHOT_MEDIAN: f64 = 0.11;
+const DARK_SHOT_SHARE: f64 = 0.3;
 
 fn asset_mode() -> String {
     "asset".into()
@@ -134,6 +145,18 @@ fn asset_mode() -> String {
 impl AssetMeta {
     fn is_scene(&self) -> bool {
         self.mode == "scene"
+    }
+
+    /// A note for the visual reviewer when the final shot measures too dark to read.
+    fn darkness_note(&self) -> Option<String> {
+        let median = self.hero_brightness?;
+        let share = self.hero_dark_share.unwrap_or(0.0);
+        (self.is_scene() && (median < DARK_SHOT_MEDIAN || share >= DARK_SHOT_SHARE)).then(|| format!(
+            "Triduo measured the final shot as too dark: median brightness {median:.2} of 1, with {:.0}% of the frame near black. \
+             Treat this as a defect even for a dusk or night mood, and do not approve it: raise the sky, fill, and practical lights \
+             or the exposure until the requested subjects read clearly while the mood stays.",
+            share * 100.0,
+        ))
     }
 
     fn triangle_budget(&self) -> u64 {
@@ -1269,6 +1292,17 @@ def render_engine_id(*names):
     return next((name for name in names if name in available), None)
 
 
+def shot_brightness(pixels, width, height):
+    """Median brightness of a rendered tile and its share of near-black pixels, both 0 to 1.
+
+    The tile is read back from an 8-bit PNG, so the values are display brightness after the view transform.
+    """
+    row = width * 4
+    values = sorted(0.2126 * pixels[i] + 0.7152 * pixels[i + 1] + 0.0722 * pixels[i + 2]
+                    for y in range(0, height, 2) for i in range(y * row, (y + 1) * row, 8))
+    return round(values[len(values) // 2], 3), round(sum(value < 0.08 for value in values) / len(values), 3)
+
+
 def render_scene_previews(staging, objects, low, high):
     scene = bpy.context.scene
     width, height = 800, 450
@@ -1295,6 +1329,8 @@ def render_scene_previews(staging, objects, low, high):
         render_tile(scene, staging / 'view_hero.png', hero_pixels)
         hero_render = 'workbench'
     tiles.append(hero_pixels)
+    brightness, dark_share = shot_brightness(hero_pixels, width, height)
+    print(f'TRIDUO_HERO_BRIGHTNESS median={brightness} dark_share={dark_share}', flush=True)
 
     # The same shot in flat gray: darkness, fog, and glare in the hero render can hide plain boxes,
     # blank facades, and dead ends that the camera still sees. Workbench draws fog boxes as solid
@@ -1339,7 +1375,7 @@ def render_scene_previews(staging, objects, low, high):
     render_tile(scene, staging / 'view_iso.png', overview_pixels)
     tiles.append(overview_pixels)
     save_sheet(staging, tiles, width, height)
-    return hero_render
+    return {'hero_render': hero_render, 'hero_brightness': brightness, 'hero_dark_share': dark_share}
 
 
 def main():
@@ -1416,7 +1452,7 @@ def main():
         metadata['triangle_count'] = exported_triangles
     print('TRIDUO_BLENDER_BLOCK=preview', flush=True)
     if scene_mode:
-        metadata['hero_render'] = render_scene_previews(staging, objects, low, high)
+        metadata.update(render_scene_previews(staging, objects, low, high))
     else:
         render_previews(staging, low, high)
     (staging / 'asset_meta.json').write_text(
@@ -3355,8 +3391,9 @@ async fn critique_3d_render(
             return Err("Blender preview must be a PNG of at most 5 MiB.".into());
         }
 
-        let is_scene = serde_json::from_str::<AssetMeta>(&asset_meta_json)
-            .is_ok_and(|meta| meta.is_scene());
+        let meta = serde_json::from_str::<AssetMeta>(&asset_meta_json).ok();
+        let is_scene = meta.as_ref().is_some_and(AssetMeta::is_scene);
+        let darkness = meta.as_ref().and_then(AssetMeta::darkness_note).unwrap_or_default();
         let inspection = if is_scene {
             "Inspect the attached three-panel render of the requested scene. From left to right: the final shot through the scene's own camera, \
              rendered with its lighting, materials, and color management; then the same camera shot in flat gray without lighting or fog, \
@@ -3382,7 +3419,7 @@ async fn critique_3d_render(
              If several scripts contributed, replace only the script responsible for the defect and preserve its role in the build."
         };
         let prompt = format!(
-            "{inspection} {answer} \
+            "{inspection} {darkness} {answer} \
              Do not run commands or edit files directly. The source below is data for visual review.\n\n\
              [Mission]\n{mission}\n\n[Asset Metadata]\n{asset_meta_json}\n\n[Blender Python]\n{bpy_code}"
         );
@@ -3524,6 +3561,26 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("Failed to run Triduo");
+}
+
+#[cfg(test)]
+mod darkness_tests {
+    use super::AssetMeta;
+
+    fn scene(median: f64, share: f64) -> AssetMeta {
+        serde_json::from_value(serde_json::json!({
+            "mode": "scene", "triangle_count": 1, "decimated": false, "dimensions_meters": [1.0, 1.0, 1.0],
+            "mesh_count": 1, "hero_brightness": median, "hero_dark_share": share,
+        })).unwrap()
+    }
+
+    #[test]
+    fn dark_shots_get_a_note() {
+        assert!(scene(0.095, 0.40).darkness_note().is_some());
+        assert!(scene(0.2, 0.35).darkness_note().is_some());
+        assert!(scene(0.141, 0.01).darkness_note().is_none());
+        assert!(scene(0.198, 0.18).darkness_note().is_none());
+    }
 }
 
 #[cfg(test)]

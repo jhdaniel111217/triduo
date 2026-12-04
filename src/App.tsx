@@ -54,6 +54,10 @@ interface GeneratedArtifact {
 interface AssetMeta {
   mode: "asset" | "scene";
   hero_render?: "eevee" | "workbench";
+  /** Median display brightness of a scene's final shot, 0 to 1. */
+  hero_brightness?: number;
+  /** Share of the final shot's pixels that are near black, 0 to 1. */
+  hero_dark_share?: number;
   triangle_count: number;
   decimated: boolean;
   /** The triangle count before Triduo reduced the geometry to the budget. */
