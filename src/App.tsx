@@ -494,6 +494,17 @@ function reviewApproved(reply: string, token = "APPROVED"): boolean {
   return new RegExp(`^(?:${token}\\.?|\\*\\*${token}\\.?\\*\\*)$`, "i").test(body.trim());
 }
 
+/**
+ * True when every file the workers wrote is a Blender Python script. Such runs are built in Blender
+ * and their renders are reviewed, which catches integration mistakes more reliably than a code read.
+ */
+function blenderOnly(tasks: WorkerTask[]) {
+  const paths = tasks.flatMap(({ output }) => [...output.matchAll(/^[ \t]*(?:#|\/\/|\/\*|--)[ \t]*file(?:path)?:[ \t]*([^\s*]+)/gm)]
+    .map((match) => match[1].replace(/^[`"]|[`"]$/g, "")));
+  return paths.length > 0 && paths.every((path) => path.toLowerCase().endsWith(".py"))
+    && tasks.some(({ output }) => /^[ \t]*(?:import bpy\b|from bpy\b)/m.test(output));
+}
+
 function lastErrorLine(log: string | null) {
   const lines = (log ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   return (lines[lines.length - 1] ?? "").slice(0, 300);
@@ -1150,7 +1161,7 @@ function App() {
           },
         );
         if (operation.stopped) return report;
-        if (crossReview && canCrossReview) {
+        if (crossReview && canCrossReview && !blenderOnly(tasks)) {
           enterPhase(report, "review");
           tasks = await reviewTasks(context, tasks, plan, operation);
         }
