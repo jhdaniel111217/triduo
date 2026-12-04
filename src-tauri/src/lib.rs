@@ -985,6 +985,7 @@ fn merge_output_files(
 const BLENDER_BUILD_SCRIPT: &str = r#"import json
 import math
 import os
+import re
 import struct
 import sys
 from array import array
@@ -1047,6 +1048,78 @@ def select_meshes(objects):
         obj.hide_set(False)
         obj.select_set(True)
     bpy.context.view_layer.objects.active = objects[0]
+
+
+def base_name(name):
+    """Pine_012.001 -> Pine: the name without the numbers Blender and scripts add to copies."""
+    previous = None
+    while previous != name:
+        previous, name = name, re.sub(r'[._\-\s]*\d+$', '', name)
+    return name or previous
+
+
+def merge_repeated_fill(objects, low, high):
+    """Joins repeated props such as trees, rocks, and grass into one object per name, material, and area.
+
+    A scene of a thousand separate objects redraws slowly when the view turns in Blender and in game
+    engines. Copies are grouped only within one cell of an 8 by 8 grid over the scene, so the merged
+    chunks stay local for culling and for the overview, and only names repeated eight times or more count.
+    """
+    span = max(max(hi - lo for lo, hi in zip(low, high)), 1e-3)
+    cell = span / 8
+    eligible = [
+        obj for obj in objects
+        if obj.parent is None and not obj.children and not obj.constraints and obj.animation_data is None
+        and obj.data.shape_keys is None and not obj.hide_render and not volume_only(obj)
+    ]
+    repeats = {}
+    for obj in eligible:
+        repeats[base_name(obj.name)] = repeats.get(base_name(obj.name), 0) + 1
+    groups = {}
+    for obj in eligible:
+        name = base_name(obj.name)
+        if repeats[name] < 8:
+            continue
+        where = obj.matrix_world.translation
+        key = (
+            name,
+            tuple(slot.material.name if slot.material else '' for slot in obj.material_slots),
+            tuple(sorted(collection.name for collection in obj.users_collection)),
+            int((where.x - low[0]) // cell), int((where.y - low[1]) // cell),
+        )
+        groups.setdefault(key, []).append(obj)
+    merged = 0
+    for (name, *_), group in groups.items():
+        if len(group) < 2:
+            continue
+        # Joining keeps only the active object's modifiers, so each copy's modifiers are applied first.
+        select_meshes(group)
+        if any(obj.modifiers for obj in group):
+            bpy.ops.object.convert(target='MESH')
+            group = list(bpy.context.selected_objects)
+            select_meshes(group)
+        bpy.ops.object.join()
+        bpy.context.view_layer.objects.active.name = f'{name}_merged'
+        merged += len(group) - 1
+    bpy.ops.object.select_all(action='DESELECT')
+    if merged:
+        print(f'TRIDUO_MERGED objects={merged} groups={len(groups)}', flush=True)
+    return merged
+
+
+def light_viewport(objects, low, high):
+    """Opens the saved file in the solid view, which stays smooth on large scenes, and draws fog as wire."""
+    span = max((Vector(high) - Vector(low)).length, 1.0)
+    for obj in objects:
+        if volume_only(obj):
+            obj.display_type = 'WIRE'
+    for screen in bpy.data.screens:
+        for area in screen.areas:
+            for space in area.spaces:
+                if space.type == 'VIEW_3D':
+                    space.shading.type = 'SOLID'
+                    space.shading.color_type = 'MATERIAL'
+                    space.clip_end = max(space.clip_end, span * 3)
 
 
 def recalculate_normals(objects):
@@ -1463,6 +1536,10 @@ def main():
         tolerance = max(1.0, *(hi - lo for lo, hi in zip(low, high))) * 1e-5
         if max(abs((low[0] + high[0]) * 0.5), abs((low[1] + high[1]) * 0.5), abs(low[2])) > tolerance:
             raise RuntimeError('The evaluated geometry could not be aligned to the floor and centered.')
+
+    if scene_mode and merge_repeated_fill(objects, low, high):
+        objects = mesh_objects()
+    light_viewport(objects, low, high)
 
     units = scene.unit_settings.scale_length
     metadata = {
