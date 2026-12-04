@@ -9,7 +9,7 @@ use browser_cli::{BrowserCli, ClaudeLogin, BROWSER_CLIS};
 use model_settings::{apply_cli_settings, cli_model_catalog, ModelCatalog, ModelSettings};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
@@ -308,6 +308,14 @@ fn native_path(path: PathBuf) -> PathBuf {
     path
 }
 
+/// Where Triduo creates a new project folder for each run without a chosen workspace.
+fn projects_root() -> PathBuf {
+    env::var_os("USERPROFILE")
+        .map(|home| PathBuf::from(home).join("Documents"))
+        .unwrap_or_else(env::temp_dir)
+        .join("Triduo_Projects")
+}
+
 fn create_generated_workspace(mission: &str) -> Result<PathBuf, String> {
     let mission_name: String = mission
         .chars()
@@ -323,10 +331,7 @@ fn create_generated_workspace(mission: &str) -> Result<PathBuf, String> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let parent = env::var_os("USERPROFILE")
-        .map(|home| PathBuf::from(home).join("Documents"))
-        .unwrap_or_else(env::temp_dir)
-        .join("Triduo_Projects");
+    let parent = projects_root();
     fs::create_dir_all(&parent)
         .map_err(|err| format!("Cannot create {}: {err}", parent.display()))?;
     let mut candidate = parent.join(format!("{mission_name}_{timestamp}"));
@@ -3134,6 +3139,65 @@ fn list_benchmark_reports(app: tauri::AppHandle, limit: Option<usize>) -> Result
         .collect())
 }
 
+/// Deletes the project folders of all but the newest `keep` benchmark reports and clears their
+/// links in those reports. Only folders directly inside `root` are deleted; scores stay.
+fn prune_benchmark_reports(reports: &Path, root: &Path, keep: usize) -> Result<usize, String> {
+    let mut paths: Vec<_> = fs::read_dir(reports)
+        .map_err(|err| err.to_string())?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    paths.sort();
+    paths.reverse();
+    let output_dirs = |report: &Value| -> Vec<String> {
+        report["results"].as_array().into_iter().flatten()
+            .filter_map(|result| result["outputDir"].as_str().filter(|dir| !dir.is_empty()).map(str::to_string))
+            .collect()
+    };
+    let loaded: Vec<(PathBuf, Value)> = paths.into_iter()
+        .filter_map(|path| Some((path.clone(), serde_json::from_slice(&fs::read(&path).ok()?).ok()?)))
+        .collect();
+    let kept: HashSet<String> = loaded.iter().take(keep).flat_map(|(_, report)| output_dirs(report)).collect();
+    let Ok(root) = root.canonicalize() else { return Ok(0) };
+    let mut removed = 0;
+    for (path, mut report) in loaded.into_iter().skip(keep) {
+        let mut changed = false;
+        for result in report["results"].as_array_mut().into_iter().flatten() {
+            let Some(dir) = result["outputDir"].as_str().filter(|dir| !dir.is_empty()).map(str::to_string) else { continue };
+            if kept.contains(&dir) {
+                continue;
+            }
+            let folder = Path::new(&dir);
+            let inside_root = folder.canonicalize().ok()
+                .is_some_and(|folder| folder.parent() == Some(root.as_path()));
+            let plain_dir = fs::symlink_metadata(folder).is_ok_and(|meta| meta.is_dir() && !is_redirect(&meta));
+            if inside_root && plain_dir {
+                fs::remove_dir_all(folder).map_err(|err| format!("Cannot delete {dir}: {err}"))?;
+                removed += 1;
+            }
+            if inside_root || !folder.exists() {
+                result["outputDir"] = Value::String(String::new());
+                changed = true;
+            }
+        }
+        if changed {
+            let json = serde_json::to_vec_pretty(&report).map_err(|err| err.to_string())?;
+            fs::write(&path, json).map_err(|err| format!("Cannot update the benchmark report: {err}"))?;
+        }
+    }
+    Ok(removed)
+}
+
+/// Keeps the project folders of the newest `keep` benchmark runs and deletes older ones; returns how many were deleted.
+#[tauri::command]
+async fn prune_benchmark_outputs(app: tauri::AppHandle, keep: usize) -> Result<usize, String> {
+    let reports = benchmark_dir(&app)?;
+    tokio::task::spawn_blocking(move || prune_benchmark_reports(&reports, &projects_root(), keep))
+        .await
+        .map_err(|err| format!("Benchmark cleanup failed: {err}"))?
+}
+
 #[tauri::command]
 fn open_benchmark_folder(app: tauri::AppHandle) -> Result<String, String> {
     open_folder_in_explorer(benchmark_dir(&app)?.to_string_lossy().into_owned())
@@ -3540,6 +3604,7 @@ pub fn run() {
         .manage(DeploymentLock::default())
         .manage(ActiveRuns::default())
         .invoke_handler(tauri::generate_handler![
+            prune_benchmark_outputs,
             auto_deploy_outputs,
             critique_3d_render,
             review_web_ui,
@@ -3561,6 +3626,45 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("Failed to run Triduo");
+}
+
+#[cfg(test)]
+mod benchmark_prune_tests {
+    use super::prune_benchmark_reports;
+    use std::fs;
+
+    #[test]
+    fn deletes_only_old_project_folders_inside_the_root() {
+        let base = std::env::temp_dir().join(format!("triduo-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (reports, root, outside) = (base.join("reports"), base.join("projects"), base.join("elsewhere"));
+        for dir in [&reports, &root, &outside] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let project = |name: &str| {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("index.html"), "x").unwrap();
+            dir.to_string_lossy().into_owned()
+        };
+        let (old, newer, newest) = (project("old_1"), project("newer_2"), project("newest_3"));
+        let foreign = outside.to_string_lossy().into_owned();
+        let write = |id: &str, dirs: &[&str]| {
+            let results: Vec<_> = dirs.iter().map(|dir| serde_json::json!({ "outputDir": dir })).collect();
+            fs::write(reports.join(format!("{id}.json")), serde_json::json!({ "id": id, "results": results }).to_string()).unwrap();
+        };
+        write("bench-1", &[&old, &foreign]);
+        write("bench-2", &[&newer]);
+        write("bench-3", &[&newest]);
+
+        assert_eq!(prune_benchmark_reports(&reports, &root, 2).unwrap(), 1);
+        assert!(!root.join("old_1").exists());
+        assert!(root.join("newer_2").exists() && root.join("newest_3").exists() && outside.exists());
+        let old_report: serde_json::Value = serde_json::from_slice(&fs::read(reports.join("bench-1.json")).unwrap()).unwrap();
+        assert_eq!(old_report["results"][0]["outputDir"], "");
+        assert_eq!(old_report["results"][1]["outputDir"], foreign.as_str());
+        let _ = fs::remove_dir_all(&base);
+    }
 }
 
 #[cfg(test)]

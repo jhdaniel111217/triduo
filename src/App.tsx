@@ -214,6 +214,9 @@ const BENCHMARK_CASES: BenchmarkCase[] = [
   },
 ];
 
+/** Benchmarks whose project folders are kept; older benchmark folders are deleted to save disk space. */
+const BENCHMARK_KEPT_RUNS = 3;
+
 /** Screenshot reviews per run: up to two rounds of corrections, each checked again by the next round. */
 const REVIEW_ROUNDS = 3;
 
@@ -1242,7 +1245,14 @@ function App() {
       setBenchmarkRun({ ...report });
       await saveBenchmark(report);
       const passed = report.results.filter((result) => result.passed).length;
-      setStatus(`Benchmark ${report.finished ? "finished" : "stopped"} · ${passed}/${report.results.length} passed`);
+      let cleanup = "";
+      try {
+        const removed = await invoke<number>("prune_benchmark_outputs", { keep: BENCHMARK_KEPT_RUNS });
+        if (removed) cleanup = ` · deleted ${removed} old benchmark folder${removed === 1 ? "" : "s"}`;
+      } catch (error) {
+        cleanup = ` · old benchmark folders not deleted: ${errorMessage(error)}`;
+      }
+      setStatus(`Benchmark ${report.finished ? "finished" : "stopped"} · ${passed}/${report.results.length} passed${cleanup}`);
     } finally {
       setBenchmarkCurrent(null);
       setBenchmarking(false);
@@ -1564,6 +1574,7 @@ function App() {
         </div>
         <p className="model-setting-note benchmark-note">
           Runs each case in a new workspace with the current commander, workers, and models, then checks it against its pass rules.
+          Project folders are kept for the last {BENCHMARK_KEPT_RUNS} benchmarks; older ones are deleted and only their scores stay.
         </p>
         <fieldset className="benchmark-cases" disabled={isRunning}>
           <legend>Cases</legend>
