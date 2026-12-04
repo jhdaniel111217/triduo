@@ -3238,6 +3238,68 @@ fn benchmark_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+fn history_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_local_data_dir().map_err(|err| err.to_string())?.join("history");
+    fs::create_dir_all(&dir).map_err(|err| format!("Cannot create the history folder: {err}"))?;
+    Ok(dir)
+}
+
+/// A history id is a plain file name: letters, digits, dashes, and underscores.
+fn history_file(dir: &Path, id: &str) -> Result<PathBuf, String> {
+    if id.is_empty() || id.len() > 80 || !id.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')) {
+        return Err("The run record needs a simple id.".into());
+    }
+    Ok(dir.join(format!("{id}.json")))
+}
+
+/// Saves one run of the library (its request, plan, outputs, and result) as JSON.
+#[tauri::command]
+fn save_run_record(app: tauri::AppHandle, record: Value) -> Result<(), String> {
+    let path = history_file(&history_dir(&app)?, record["id"].as_str().unwrap_or_default())?;
+    let json = serde_json::to_vec(&record).map_err(|err| err.to_string())?;
+    fs::write(&path, json).map_err(|err| format!("Cannot save the run: {err}"))
+}
+
+/// Lists the library, newest first, with only what the sidebar shows.
+#[tauri::command]
+async fn list_run_records(app: tauri::AppHandle) -> Result<Vec<Value>, String> {
+    let dir = history_dir(&app)?;
+    tokio::task::spawn_blocking(move || {
+        let mut records: Vec<Value> = fs::read_dir(&dir)
+            .map_err(|err| err.to_string())?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .filter_map(|path| serde_json::from_slice::<Value>(&fs::read(path).ok()?).ok())
+            .map(|record| serde_json::json!({
+                "id": record["id"], "title": record["title"], "startedAt": record["startedAt"],
+                "updatedAt": record["updatedAt"], "outcome": record["outcome"], "kind": record["kind"],
+            }))
+            .collect();
+        records.sort_by(|a, b| b["updatedAt"].as_str().unwrap_or("").cmp(a["updatedAt"].as_str().unwrap_or("")));
+        Ok(records)
+    })
+    .await
+    .map_err(|err| format!("Cannot list the library: {err}"))?
+}
+
+#[tauri::command]
+fn load_run_record(app: tauri::AppHandle, id: String) -> Result<Value, String> {
+    let path = history_file(&history_dir(&app)?, &id)?;
+    serde_json::from_slice(&fs::read(&path).map_err(|err| format!("Cannot open the run: {err}"))?)
+        .map_err(|err| format!("The saved run is damaged: {err}"))
+}
+
+/// Removes a run from the library. Its project folder stays on disk.
+#[tauri::command]
+fn delete_run_record(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    let path = history_file(&history_dir(&app)?, &id)?;
+    match fs::remove_file(&path) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(format!("Cannot remove the run: {err}")),
+        _ => Ok(()),
+    }
+}
+
 /// Saves one benchmark report as JSON and returns its path.
 #[tauri::command]
 fn save_benchmark_report(app: tauri::AppHandle, report: Value) -> Result<String, String> {
@@ -3833,6 +3895,10 @@ pub fn run() {
         .manage(DeploymentLock::default())
         .manage(ActiveRuns::default())
         .invoke_handler(tauri::generate_handler![
+            save_run_record,
+            list_run_records,
+            load_run_record,
+            delete_run_record,
             check_prerequisites,
             prune_benchmark_outputs,
             auto_deploy_outputs,

@@ -304,6 +304,54 @@ const AGENT_LABELS: Record<AgentType, string> = {
 const ALL_AGENTS: AgentType[] = ["gemini", "chatgpt", "claude"];
 const PROVIDER_SETTINGS_KEY = "triduo.provider-settings";
 const PURPOSE_KEY = "triduo.purpose";
+const SIDEBAR_KEY = "triduo.sidebar-open";
+
+/** One run in the library, as the sidebar lists it. */
+interface RunSummary {
+  id: string;
+  title: string;
+  startedAt: string;
+  updatedAt: string;
+  outcome?: "running" | "done" | "failed" | "stopped";
+}
+
+/** Everything needed to show a past run again and keep refining it. */
+interface RunRecord extends RunSummary {
+  mission: string;
+  purpose: Purpose;
+  workspaceDir: string | null;
+  appliedFiles: Record<string, string>;
+  status: string;
+  stage: Stage;
+  plan: string;
+  tasks: WorkerTask[];
+  artifacts: GeneratedArtifact[];
+  assetMeta: AssetMeta | null;
+  outputDir: string;
+  warnings: Notice[];
+  error: Notice | null;
+  seconds: number | null;
+}
+
+/** Starting points on the home screen. */
+const EXAMPLE_PROMPTS = [
+  { label: "Landing page", prompt: "Build a landing page for a small neighborhood bakery: a header with the name and menu, six featured breads with prices, opening hours, a map section, and a reservation form. It must look clean on phones." },
+  { label: "React app", prompt: "Build a habit tracker web app with Vite, React, and TypeScript. Users add habits, check them off each day, see a weekly streak chart, and their data stays in localStorage. Cover the habit logic with Vitest tests." },
+  { label: "Roblox model", prompt: "Create a cute low-poly spaceship 3D model for a Roblox game: a round body, two wings, a glass cockpit, and engine exhausts at the back, painted bright blue and white." },
+  { label: "Cinematic scene", prompt: "Create a cinematic Blender scene of a rainy Japanese alley at night: small shops on both sides, neon signs reflected on the wet ground, power lines, a vending machine, and a camera at eye level looking down the alley." },
+];
+
+/** "3 min ago", "Yesterday", or a date, for library entries. */
+function formatWhen(iso: string) {
+  const time = new Date(iso).getTime();
+  if (!Number.isFinite(time)) return "";
+  const minutes = Math.round((Date.now() - time) / 60_000);
+  if (minutes < 1) return "Just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  if (minutes < 24 * 60) return `${Math.round(minutes / 60)} h ago`;
+  if (minutes < 48 * 60) return "Yesterday";
+  return new Date(time).toLocaleDateString();
+}
 
 /** A program Triduo uses to build or check a kind of project, as check_prerequisites reports it. */
 interface Prerequisite {
@@ -771,10 +819,139 @@ function App() {
 
   const activeOperation = useRef<Operation | null>(null);
   const lastContext = useRef<RunContext | null>(null);
+  const [sidebarOpen, setSidebarOpen] = useState(() => {
+    try { return localStorage.getItem(SIDEBAR_KEY) !== "false"; } catch { return true; }
+  });
+  const [teamOpen, setTeamOpen] = useState(false);
+  const [library, setLibrary] = useState<RunSummary[]>([]);
+  const [currentRunId, setCurrentRunId] = useState<string | null>(null);
+  /** The library entry the current run saves into; null for benchmark runs and before the first run. */
+  const runIdentity = useRef<{ id: string; startedAt: string } | null>(null);
+  const wasRunning = useRef(false);
   const otherWorkers = ALL_AGENTS.filter((agent) => agent !== commander && enabledWorkers[agent]);
   const participants = commanderSelfWork ? [commander, ...otherWorkers] : otherWorkers;
   const canCrossReview = participants.length >= 2;
   const hasStarted = isRunning || totalSeconds !== null;
+  const isHome = !hasStarted && currentRunId === null;
+  const teamSummary = [commander, ...otherWorkers.filter((agent) => agent !== commander)]
+    .map((agent) => AGENT_LABELS[agent]).join(" + ");
+
+  useEffect(() => {
+    try { localStorage.setItem(SIDEBAR_KEY, String(sidebarOpen)); } catch {
+      // Keep the choice for this window.
+    }
+  }, [sidebarOpen]);
+
+  useEffect(() => {
+    void loadLibrary();
+  }, []);
+
+  // Saves the current run to the library when it starts and again when it ends, so the
+  // library shows a run in progress and later its result.
+  useEffect(() => {
+    const started = isRunning && !wasRunning.current;
+    const ended = !isRunning && wasRunning.current;
+    wasRunning.current = isRunning;
+    if ((started || ended) && runIdentity.current && !benchmarking) void saveRunRecord(started ? "running" : undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isRunning]);
+
+  async function loadLibrary() {
+    try {
+      setLibrary(await invoke<RunSummary[]>("list_run_records"));
+    } catch {
+      // The library is optional; runs still work without it.
+    }
+  }
+
+  async function saveRunRecord(outcome?: RunSummary["outcome"]) {
+    const identity = runIdentity.current;
+    const context = lastContext.current;
+    if (!identity || !context) return;
+    const record: RunRecord = {
+      id: identity.id,
+      title: context.mission.split(/\r?\n/)[0].slice(0, 80) || "Untitled run",
+      startedAt: identity.startedAt,
+      updatedAt: new Date().toISOString(),
+      outcome: outcome ?? (stepStage === "error" ? "failed" : stepStage === "done" ? "done" : "stopped"),
+      mission: context.mission,
+      purpose: context.purpose,
+      workspaceDir: context.workspaceDir,
+      appliedFiles: context.appliedFiles,
+      status,
+      stage: stepStage,
+      plan: commanderPlanLog,
+      tasks: workerTasks.map((task) => ({ ...task, feedbackInput: "" })),
+      artifacts: deployArtifacts,
+      assetMeta,
+      outputDir,
+      warnings: reviewWarnings,
+      error: deployErrorLog,
+      seconds: totalSeconds,
+    };
+    try {
+      await invoke("save_run_record", { record });
+      await loadLibrary();
+    } catch (error) {
+      setStatus(`The run was not saved to the library · ${errorMessage(error)}`);
+    }
+  }
+
+  /** Clears the screen back to the home composer. */
+  function startNewTask() {
+    if (activeOperation.current) return;
+    runIdentity.current = null;
+    lastContext.current = null;
+    setCurrentRunId(null);
+    setMission("");
+    setWorkerTasks([]);
+    setDeployArtifacts([]);
+    setAssetMeta(null);
+    setOutputDir("");
+    setReviewWarnings([]);
+    setDeployErrorLog(null);
+    setTotalSeconds(null);
+    setStepStage("idle");
+    setStatus("Ready");
+    setCommanderPlanLog("Enter a goal to see the plan and assigned tasks.");
+  }
+
+  /** Shows a past run as it ended, ready to refine. */
+  async function openRunRecord(id: string) {
+    if (activeOperation.current) return;
+    try {
+      const record = await invoke<RunRecord>("load_run_record", { id });
+      runIdentity.current = { id: record.id, startedAt: record.startedAt };
+      lastContext.current = {
+        mission: record.mission, workspaceDir: record.workspaceDir ?? (record.outputDir || null),
+        appliedFiles: record.appliedFiles ?? {}, purpose: record.purpose ?? "game", report: newRunReport(),
+      };
+      setCurrentRunId(record.id);
+      setMission(record.mission);
+      setWorkerTasks(record.tasks ?? []);
+      setDeployArtifacts(record.artifacts ?? []);
+      setAssetMeta(record.assetMeta ?? null);
+      setOutputDir(record.outputDir ?? "");
+      setReviewWarnings(record.warnings ?? []);
+      setDeployErrorLog(record.error ?? null);
+      setTotalSeconds(record.seconds ?? 0);
+      setStepStage(record.stage === "error" || record.stage === "done" ? record.stage : "idle");
+      setStatus(record.status || "Ready");
+      setCommanderPlanLog(record.plan ?? "");
+    } catch (error) {
+      setStatus(errorMessage(error));
+    }
+  }
+
+  async function deleteRunRecord(id: string) {
+    try {
+      await invoke("delete_run_record", { id });
+      if (id === currentRunId) startNewTask();
+      await loadLibrary();
+    } catch (error) {
+      setStatus(errorMessage(error));
+    }
+  }
   const benchmarkStep = `${Math.max(1, benchmarkQueue.indexOf(benchmarkCurrent ?? "") + 1)}/${benchmarkQueue.length}`;
 
   function handleSelectCommander(nextCommander: AgentType) {
@@ -1333,6 +1510,11 @@ function App() {
   async function runMission(goal: string, workspaceDir: string | null, purpose: Purpose, quiet = false): Promise<RunReport> {
     const report = newRunReport();
     const context: RunContext = { mission: goal, workspaceDir, appliedFiles: {}, purpose, report, quiet };
+    // Each run from the composer is a new library entry; benchmark runs stay out of the library.
+    const identity = quiet ? null : { id: `run-${Date.now()}`, startedAt: new Date().toISOString() };
+    runIdentity.current = identity;
+    setCurrentRunId(identity?.id ?? null);
+    setTeamOpen(false);
     const limits = PURPOSES[purpose];
     lastContext.current = context;
     const operation = startOperation("planning");
@@ -1571,10 +1753,168 @@ function App() {
     }
   }
 
+  const composer = (
+    <>
+      <div className="feedback-bar">
+        <label htmlFor="workspace-path">Workspace</label>
+        <input
+          id="workspace-path"
+          className="feedback-input"
+          type="text"
+          placeholder="Existing folder path or leave blank for a new workspace"
+          value={workspacePath}
+          onChange={(event) => setWorkspacePath(event.target.value)}
+          disabled={isRunning || pickingWorkspace}
+        />
+        <button className="btn" onClick={handlePickWorkspace} disabled={isRunning || pickingWorkspace}>
+          Browse
+        </button>
+      </div>
+      <div className="mission-box">
+        <textarea
+          className="mission-input"
+          rows={2}
+          placeholder="Describe the software change or 3D asset you want to build."
+          value={mission}
+          onChange={(e) => setMission(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !isRunning) {
+              e.preventDefault();
+              handleStartCommand();
+            }
+          }}
+        />
+        <div className="team-anchor">
+          <button type="button" className="btn team-button" aria-expanded={teamOpen} disabled={isRunning}
+            title="Choose the commander and workers" onClick={() => setTeamOpen((open) => !open)}>
+            Team · {teamSummary}
+          </button>
+          {teamOpen && (
+            <div className="team-menu" role="group" aria-label="AI team">
+              <div className="agent-group">
+                <span className="group-label">Commander</span>
+                <div className="agent-pills">
+                  {ALL_AGENTS.map((agent) => (
+                    <button
+                      key={agent}
+                      className={`agent-chip ${commander === agent ? "selected-commander" : ""}`}
+                      onClick={() => handleSelectCommander(agent)}
+                      disabled={isRunning}
+                    >
+                      {AGENT_LABELS[agent]}
+                    </button>
+                  ))}
+                </div>
+                <label className="checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={commanderSelfWork}
+                    onChange={(e) => setCommanderSelfWork(e.target.checked)}
+                    disabled={isRunning}
+                  />
+                  Include Commander
+                </label>
+                <label className="checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={canCrossReview && crossReview}
+                    onChange={(event) => setCrossReview(event.target.checked)}
+                    disabled={isRunning || !canCrossReview}
+                  />
+                  Cross-Review
+                </label>
+
+                <span style={{ color: "rgba(255,255,255,0.08)" }}>|</span>
+
+                <span className="group-label">Workers</span>
+                <div className="agent-pills">
+                  {ALL_AGENTS.filter((a) => a !== commander).map((agent) => (
+                    <button
+                      key={agent}
+                      className={`agent-chip ${enabledWorkers[agent] ? "selected-worker" : ""}`}
+                      onClick={() => toggleWorker(agent)}
+                      disabled={isRunning}
+                    >
+                      {AGENT_LABELS[agent]}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <button type="button" className="btn" onClick={() => setTeamOpen(false)}>Done</button>
+            </div>
+          )}
+        </div>
+        <label className="purpose-picker" title={PURPOSES[missionPurpose].description}>
+          <span>For</span>
+          <select value={purposeChoice} disabled={isRunning} aria-label="What is it for?"
+            onChange={(event) => setPurposeChoice(parsePurposeChoice(event.target.value))}>
+            <option value="auto">Auto · {PURPOSES[detectedPurpose ?? "game"].label}</option>
+            {(Object.keys(PURPOSES) as Purpose[]).map((purpose) => (
+              <option key={purpose} value={purpose}>{PURPOSES[purpose].label}</option>
+            ))}
+          </select>
+        </label>
+        {totalSeconds !== null && (
+          <span className="run-timer">
+            Total time <strong>{formatDuration(totalSeconds)}</strong>
+          </span>
+        )}
+        <div className="fast-menu-anchor" ref={fastMenu}>
+          <button type="button" className="btn fast-bolt" ref={fastButton} disabled={isRunning}
+            aria-label="Fast mode options" aria-expanded={fastMenuOpen} aria-controls={fastMenuOpen ? "fast-mode-menu" : undefined}
+            data-active={hasFastEnabled} title="Fast mode" onClick={() => setFastMenuOpen((open) => !open)}>
+            <LightningIcon />
+          </button>
+          {fastMenuOpen && (
+            <div id="fast-mode-menu" className="fast-menu" role="group" aria-label="Fast mode by provider">
+              <p className="fast-menu-title">Fast mode</p>
+              {activeFastProviders.map((agent) => {
+                const config = providers[agent];
+                const choices = modelCatalogs[agent];
+                const catalog = choices?.model === config.model ? choices.catalog : undefined;
+                const available = catalog?.fast_available === true;
+                const error = modelLoadErrors[agent];
+                const unavailable = agent === "gemini" && !canLoadGeminiModels
+                  ? geminiStartup === "checking" ? "Checking connection…" : "Connect Gemini"
+                  : error ? "Could not check availability" : catalog ? "Unavailable for this model" : "Checking availability…";
+                return (
+                  <button type="button" className="btn fast-menu-option" key={agent}
+                    aria-label={`${PROVIDER_NAMES[agent]} Fast mode`} aria-pressed={config.fast}
+                    title={error || (!available ? unavailable : "May use more of your plan allowance.")}
+                    disabled={!available && !config.fast}
+                    onClick={() => updateProviderSettings(agent, { fast: !config.fast })}>
+                    <span>{PROVIDER_NAMES[agent]}{!available && !config.fast && <small>{unavailable}</small>}</span>
+                    <LightningIcon />
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+        {!isRunning ? (
+          <button className="btn btn-primary mission-submit" onClick={() => void handleStartCommand()} disabled={connectingAgent !== null || pickingWorkspace}>
+            Run
+          </button>
+        ) : (
+          <button className="btn btn-danger mission-submit" onClick={handleStop}>
+            Stop
+          </button>
+        )}
+      </div>
+    </>
+  );
+
   return (
     <div className="app-shell">
       <header className="topbar">
         <div className="brand-group">
+          <button type="button" className="win-btn sidebar-toggle" aria-label={sidebarOpen ? "Hide the sidebar" : "Show the sidebar"}
+            aria-expanded={sidebarOpen} onClick={() => setSidebarOpen((open) => !open)}>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+              <rect x="1.5" y="2.5" width="13" height="11" rx="2" />
+              <line x1="6" y1="2.5" x2="6" y2="13.5" />
+            </svg>
+          </button>
           <div className="brand-logo">
             <span className="brand-mark" />
             TRIDUO
@@ -1597,35 +1937,6 @@ function App() {
         </div>
 
         <div className="topbar-actions">
-          {ALL_AGENTS.map((agent) => {
-            const connected = cliReady[agent];
-            const checking = agent === "gemini" && geminiStartup === "checking";
-            const checkFailed = agent === "gemini" && geminiStartup === "failed";
-            return (
-              <button
-                key={agent}
-                className="btn"
-                disabled={isRunning || connectingAgent !== null}
-                onClick={() => handleSetupCli(agent)}
-                title={checking ? "Checking saved Gemini connection"
-                  : checkFailed ? "Gemini connection check failed. Click to retry."
-                  : connected ? `${AGENT_LABELS[agent]} connected`
-                  : agent === "claude" ? CLAUDE_PLAN_NOTICE : `Connect ${AGENT_LABELS[agent]}`}
-              >
-                <span
-                  style={{
-                    width: "6px",
-                    height: "6px",
-                    borderRadius: "50%",
-                    backgroundColor: connected ? "#10b981" : "#f59e0b",
-                    boxShadow: connected ? "0 0 6px rgba(16, 185, 129, 0.7)" : "none",
-                  }}
-                />
-                {agent === connectingAgent ? `${AGENT_LABELS[agent]} connecting…` : checking && !connected ? "GEMINI checking…" : AGENT_LABELS[agent]}
-              </button>
-            );
-          })}
-
           <div className="win-controls">
             <button
               className="win-btn"
@@ -1665,95 +1976,6 @@ function App() {
           {claudeSignInStarted && <button type="button" className="btn" onClick={cancelClaudeSignIn}>Cancel</button>}
         </div>
       )}
-
-      <div className="control-bar">
-        <div className="agent-group">
-          <span className="group-label">Commander</span>
-          <div className="agent-pills">
-            {ALL_AGENTS.map((agent) => (
-              <button
-                key={agent}
-                className={`agent-chip ${commander === agent ? "selected-commander" : ""}`}
-                onClick={() => handleSelectCommander(agent)}
-                disabled={isRunning}
-              >
-                {AGENT_LABELS[agent]}
-              </button>
-            ))}
-          </div>
-          <label className="checkbox-label">
-            <input
-              type="checkbox"
-              checked={commanderSelfWork}
-              onChange={(e) => setCommanderSelfWork(e.target.checked)}
-              disabled={isRunning}
-            />
-            Include Commander
-          </label>
-          <label className="checkbox-label">
-            <input
-              type="checkbox"
-              checked={canCrossReview && crossReview}
-              onChange={(event) => setCrossReview(event.target.checked)}
-              disabled={isRunning || !canCrossReview}
-            />
-            Cross-Review
-          </label>
-
-          <span style={{ color: "rgba(255,255,255,0.08)" }}>|</span>
-
-          <span className="group-label">Workers</span>
-          <div className="agent-pills">
-            {ALL_AGENTS.filter((a) => a !== commander).map((agent) => (
-              <button
-                key={agent}
-                className={`agent-chip ${enabledWorkers[agent] ? "selected-worker" : ""}`}
-                onClick={() => toggleWorker(agent)}
-                disabled={isRunning}
-              >
-                {AGENT_LABELS[agent]}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="pipeline-steps">
-          <button type="button" className="btn model-settings-trigger" aria-haspopup="dialog" onClick={openModelSettings}>
-            Models
-          </button>
-          <button type="button" className={`btn model-settings-trigger${missingCore.length ? " setup-missing" : ""}`} aria-haspopup="dialog"
-            onClick={openSetup} title={missingCore.length ? `Not installed: ${missingCore.map(({ label }) => label).join(", ")}` : "Programs Triduo uses"}>
-            {missingCore.length ? `Setup · ${missingCore.length} missing` : "Setup"}
-          </button>
-          <button type="button" className="btn model-settings-trigger" aria-haspopup="dialog" onClick={openBenchmark}>
-            {benchmarking ? `Benchmark ${benchmarkStep} · running` : "Benchmark"}
-          </button>
-          <span className={`step-badge ${stepStage === "planning" ? "active" : ["coding", "deploying", "done", "error"].includes(stepStage) ? "done" : ""}`}>
-            01 · Plan
-          </span>
-          <span>→</span>
-          <span className={`step-badge ${stepStage === "coding" ? "active" : ["deploying", "done", "error"].includes(stepStage) ? "done" : ""}`}>
-            02 · Execute
-          </span>
-          <span>→</span>
-          <span
-            className={`step-badge ${stepStage === "deploying" ? "active" : stepStage === "done" ? reviewWarnings.length > 0 ? "warning" : "done" : ""}`}
-            style={
-              stepStage === "error"
-                ? { borderColor: "rgba(244, 63, 94, 0.5)", color: "#fda4af", background: "rgba(244, 63, 94, 0.1)" }
-                : undefined
-            }
-          >
-            {stepStage === "error"
-              ? "03 · Failed"
-              : stepStage === "done" && reviewWarnings.length > 0
-                ? "03 · Review incomplete"
-                : stepStage === "done" && !deployArtifacts.some((item) => item.verified)
-                  ? "03 · Saved"
-                  : stepStage === "done" ? "03 · Verified" : "03 · Verify"}
-          </span>
-        </div>
-      </div>
 
       <dialog className="model-settings" ref={modelDialog} aria-labelledby="model-settings-title"
         onClose={() => setModelsOpen(false)}>
@@ -1965,232 +2187,262 @@ function App() {
         })()}
       </dialog>
 
-      <div className="feedback-bar">
-        <label htmlFor="workspace-path">Workspace</label>
-        <input
-          id="workspace-path"
-          className="feedback-input"
-          type="text"
-          placeholder="Existing folder path or leave blank for a new workspace"
-          value={workspacePath}
-          onChange={(event) => setWorkspacePath(event.target.value)}
-          disabled={isRunning || pickingWorkspace}
-        />
-        <button className="btn" onClick={handlePickWorkspace} disabled={isRunning || pickingWorkspace}>
-          Browse
-        </button>
-      </div>
-
-      <div className="mission-box">
-        <textarea
-          className="mission-input"
-          rows={2}
-          placeholder="Describe the software change or 3D asset you want to build."
-          value={mission}
-          onChange={(e) => setMission(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !isRunning) {
-              e.preventDefault();
-              handleStartCommand();
-            }
-          }}
-        />
-        <label className="purpose-picker" title={PURPOSES[missionPurpose].description}>
-          <span>For</span>
-          <select value={purposeChoice} disabled={isRunning} aria-label="What is it for?"
-            onChange={(event) => setPurposeChoice(parsePurposeChoice(event.target.value))}>
-            <option value="auto">Auto · {PURPOSES[detectedPurpose ?? "game"].label}</option>
-            {(Object.keys(PURPOSES) as Purpose[]).map((purpose) => (
-              <option key={purpose} value={purpose}>{PURPOSES[purpose].label}</option>
-            ))}
-          </select>
-        </label>
-        {totalSeconds !== null && (
-          <span className="run-timer">
-            Total time <strong>{formatDuration(totalSeconds)}</strong>
-          </span>
-        )}
-        <div className="fast-menu-anchor" ref={fastMenu}>
-          <button type="button" className="btn fast-bolt" ref={fastButton} disabled={isRunning}
-            aria-label="Fast mode options" aria-expanded={fastMenuOpen} aria-controls={fastMenuOpen ? "fast-mode-menu" : undefined}
-            data-active={hasFastEnabled} title="Fast mode" onClick={() => setFastMenuOpen((open) => !open)}>
-            <LightningIcon />
-          </button>
-          {fastMenuOpen && (
-            <div id="fast-mode-menu" className="fast-menu" role="group" aria-label="Fast mode by provider">
-              <p className="fast-menu-title">Fast mode</p>
-              {activeFastProviders.map((agent) => {
-                const config = providers[agent];
-                const choices = modelCatalogs[agent];
-                const catalog = choices?.model === config.model ? choices.catalog : undefined;
-                const available = catalog?.fast_available === true;
-                const error = modelLoadErrors[agent];
-                const unavailable = agent === "gemini" && !canLoadGeminiModels
-                  ? geminiStartup === "checking" ? "Checking connection…" : "Connect Gemini"
-                  : error ? "Could not check availability" : catalog ? "Unavailable for this model" : "Checking availability…";
-                return (
-                  <button type="button" className="btn fast-menu-option" key={agent}
-                    aria-label={`${PROVIDER_NAMES[agent]} Fast mode`} aria-pressed={config.fast}
-                    title={error || (!available ? unavailable : "May use more of your plan allowance.")}
-                    disabled={!available && !config.fast}
-                    onClick={() => updateProviderSettings(agent, { fast: !config.fast })}>
-                    <span>{PROVIDER_NAMES[agent]}{!available && !config.fast && <small>{unavailable}</small>}</span>
-                    <LightningIcon />
+      <div className="app-body">
+        {sidebarOpen && (
+          <aside className="sidebar" aria-label="Library and settings">
+            <button type="button" className="btn btn-primary sidebar-new" onClick={startNewTask} disabled={isRunning}>
+              + New task
+            </button>
+            <p className="sidebar-label">Library</p>
+            <ul className="library-list">
+              {library.length === 0 && <li className="library-empty">Finished runs appear here.</li>}
+              {library.map((item) => (
+                <li key={item.id} className={item.id === currentRunId ? "active" : undefined}>
+                  <button type="button" className="library-item" disabled={isRunning} title={item.title}
+                    onClick={() => void openRunRecord(item.id)}>
+                    <span className={`library-dot ${item.outcome ?? ""}`} aria-hidden="true" />
+                    <span className="library-title">{item.title}</span>
+                    <small>{formatWhen(item.updatedAt)}</small>
                   </button>
-                );
-              })}
+                  <button type="button" className="library-delete" aria-label={`Remove ${item.title} from the library`}
+                    disabled={isRunning} onClick={() => void deleteRunRecord(item.id)}>
+                    ×
+                  </button>
+                </li>
+              ))}
+            </ul>
+            <div className="sidebar-footer">
+              <p className="sidebar-label">Accounts</p>
+              <div className="sidebar-accounts">
+                {ALL_AGENTS.map((agent) => {
+                  const connected = cliReady[agent];
+                  const checking = agent === "gemini" && geminiStartup === "checking";
+                  const checkFailed = agent === "gemini" && geminiStartup === "failed";
+                  return (
+                    <button
+                      key={agent}
+                      className="btn"
+                      disabled={isRunning || connectingAgent !== null}
+                      onClick={() => handleSetupCli(agent)}
+                      title={checking ? "Checking saved Gemini connection"
+                        : checkFailed ? "Gemini connection check failed. Click to retry."
+                        : connected ? `${AGENT_LABELS[agent]} connected`
+                        : agent === "claude" ? CLAUDE_PLAN_NOTICE : `Connect ${AGENT_LABELS[agent]}`}
+                    >
+                      <span
+                        style={{
+                          width: "6px",
+                          height: "6px",
+                          borderRadius: "50%",
+                          backgroundColor: connected ? "#10b981" : "#f59e0b",
+                          boxShadow: connected ? "0 0 6px rgba(16, 185, 129, 0.7)" : "none",
+                        }}
+                      />
+                      {agent === connectingAgent ? `${AGENT_LABELS[agent]} connecting…` : checking && !connected ? "GEMINI checking…" : AGENT_LABELS[agent]}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="sidebar-tools">
+                <button type="button" className="btn model-settings-trigger" aria-haspopup="dialog" onClick={openModelSettings}>
+                  Models
+                </button>
+                <button type="button" className={`btn model-settings-trigger${missingCore.length ? " setup-missing" : ""}`} aria-haspopup="dialog"
+                  onClick={openSetup} title={missingCore.length ? `Not installed: ${missingCore.map(({ label }) => label).join(", ")}` : "Programs Triduo uses"}>
+                  {missingCore.length ? `Setup · ${missingCore.length} missing` : "Setup"}
+                </button>
+                <button type="button" className="btn model-settings-trigger" aria-haspopup="dialog" onClick={openBenchmark}>
+                  {benchmarking ? `Benchmark ${benchmarkStep} · running` : "Benchmark"}
+                </button>
+              </div>
             </div>
+          </aside>
+        )}
+        <div className={`main-column${isHome ? " home" : ""}`}>
+          {isHome ? (
+            <div className="home-hero">
+              <h1>What do you want to build?</h1>
+              <p>Describe an app, a web page, or a 3D model. Your AI team plans it, builds it, and checks the result.</p>
+              {composer}
+              <div className="home-examples">
+                {EXAMPLE_PROMPTS.map(({ label, prompt }) => (
+                  <button key={label} type="button" className="example-chip" onClick={() => setMission(prompt)}>{label}</button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="control-bar">
+                <div className="pipeline-steps">
+                  <span className={`step-badge ${stepStage === "planning" ? "active" : ["coding", "deploying", "done", "error"].includes(stepStage) ? "done" : ""}`}>
+                    01 · Plan
+                  </span>
+                  <span>→</span>
+                  <span className={`step-badge ${stepStage === "coding" ? "active" : ["deploying", "done", "error"].includes(stepStage) ? "done" : ""}`}>
+                    02 · Execute
+                  </span>
+                  <span>→</span>
+                  <span
+                    className={`step-badge ${stepStage === "deploying" ? "active" : stepStage === "done" ? reviewWarnings.length > 0 ? "warning" : "done" : ""}`}
+                    style={
+                      stepStage === "error"
+                        ? { borderColor: "rgba(244, 63, 94, 0.5)", color: "#fda4af", background: "rgba(244, 63, 94, 0.1)" }
+                        : undefined
+                    }
+                  >
+                    {stepStage === "error"
+                      ? "03 · Failed"
+                      : stepStage === "done" && reviewWarnings.length > 0
+                        ? "03 · Review incomplete"
+                        : stepStage === "done" && !deployArtifacts.some((item) => item.verified)
+                          ? "03 · Saved"
+                          : stepStage === "done" ? "03 · Verified" : "03 · Verify"}
+                  </span>
+                </div>
+              </div>
+              {composer}
+              <main className="workspace-content">
+                {(deployArtifacts.length > 0 || deployErrorLog || reviewWarnings.length > 0) && (
+                  <section className="results-card" aria-labelledby="results-heading">
+                    <div className="results-header">
+                      <div>
+                        <h2 id="results-heading">Workspace results</h2>
+                        {assetMeta && (
+                          <p className="result-meta" title={`${assetMeta.triangle_count.toLocaleString("en-US")} triangles · ${assetMeta.mesh_count} meshes`}>
+                            {assetMeta.mode === "scene" ? "Scene" : "Single asset"} for {PURPOSES[assetMeta.purpose ?? "game"]?.label ?? PURPOSES.game.label}
+                            {" · "}{assetMeta.dimensions_meters.map((value) => value.toFixed(2)).join(" × ")} m
+                            {assetMeta.decimated && " · Simplified to fit this use"}
+                          </p>
+                        )}
+                      </div>
+                      {outputDir && (
+                        <button type="button" className="btn btn-primary" onClick={handleOpenOutput}>
+                          Open Folder
+                        </button>
+                      )}
+                    </div>
+
+                    {deployArtifacts.length > 0 && (
+                      <ul className="artifact-list" aria-label="Generated files">
+                        {deployArtifacts.map((art) => (
+                          <li key={art.rel_path} className="artifact-item">
+                            <span className="artifact-kind">{art.kind.toUpperCase()}</span>
+                            <span className="artifact-name">{art.rel_path}</span>
+                            <span className="artifact-meta">
+                              {Math.max(1, Math.round(art.size_bytes / 1024))} KB · {art.verified ? "Verified" : "Saved"}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {outputDir && <p className="result-path" title={outputDir}>{outputDir}</p>}
+                    {reviewWarnings.map((warning, index) => (
+                      <div className="result-warning" role="status" key={`${index}-${warning.summary}`}>
+                        {warning.summary}
+                        {warning.detail && (
+                          <details>
+                            <summary>Technical details</summary>
+                            <pre className="code-viewer">{warning.detail}</pre>
+                          </details>
+                        )}
+                      </div>
+                    ))}
+                    {deployErrorLog && (
+                      <div className="result-error" role="alert">
+                        <strong>{deployErrorLog.summary}</strong>
+                        <span className="result-error-hint">Describe what to change below and select Refine, or select Run to try again.</span>
+                        {deployErrorLog.detail && (
+                          <details>
+                            <summary>Technical details</summary>
+                            <pre className="code-viewer">{deployErrorLog.detail}</pre>
+                          </details>
+                        )}
+                      </div>
+                    )}
+                  </section>
+                )}
+
+                {workerTasks.length > 0 && (
+                  <section className="refine-section" aria-labelledby="refine-heading">
+                    <h2 id="refine-heading">Refine result</h2>
+                    {workerTasks.map((task) => (
+                      <form
+                        key={task.id}
+                        className="refine-form"
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          void handleSendFeedback(task.id);
+                        }}
+                      >
+                        {workerTasks.length > 1 && (
+                          <span className="role-tag" title="Commander’s suggested reasoning level">{AGENT_LABELS[task.agent]} · {task.assignedRole}{task.effort ? ` · ${task.effort.toUpperCase()}` : ""}</span>
+                        )}
+                        <input
+                          className="feedback-input"
+                          type="text"
+                          aria-label={`Refine ${AGENT_LABELS[task.agent]} output`}
+                          placeholder="Describe a change to this output"
+                          value={task.feedbackInput}
+                          onChange={(event) => {
+                            const feedbackInput = event.target.value;
+                            setWorkerTasks((previous) =>
+                              previous.map((item) => item.id === task.id ? { ...item, feedbackInput } : item),
+                            );
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter" && event.nativeEvent.isComposing) event.preventDefault();
+                          }}
+                        />
+                        <button type="submit" className="btn" disabled={isRunning || !task.feedbackInput.trim()}>
+                          Refine
+                        </button>
+                      </form>
+                    ))}
+                  </section>
+                )}
+
+                {!hasStarted && (
+                  <div className="empty-state">
+                    <span>Connect your agents, choose a workspace, and select Run.</span>
+                  </div>
+                )}
+
+                {hasStarted && (
+                  <details className="code-details">
+                    <summary>Plan and generated code</summary>
+                    <section className="worker-card">
+                      <div className="panel-header">
+                        <h2 className="panel-title">PLAN · {AGENT_LABELS[commander]}</h2>
+                      </div>
+                      <pre className="code-viewer">{commanderPlanLog}</pre>
+                    </section>
+
+                    {workerTasks.map((task) => (
+                      <section key={task.id} className="worker-card">
+                        <div className="panel-header">
+                          <h2 className="panel-title">
+                            {task.agent === commander ? "COMMANDER" : "WORKER"} · {AGENT_LABELS[task.agent]}
+                            <span className="role-tag">{task.assignedRole}</span>
+                          </h2>
+                          <button
+                            type="button"
+                            className="copy-btn"
+                            disabled={!task.output}
+                            onClick={() => handleCopyCode(task.id, task.output)}
+                          >
+                            {copiedAgent === task.id ? "Copied" : "Copy"}
+                          </button>
+                        </div>
+                        <pre className="code-viewer">{task.output}</pre>
+                      </section>
+                    ))}
+                  </details>
+                )}
+              </main>
+            </>
           )}
         </div>
-        {!isRunning ? (
-          <button className="btn btn-primary mission-submit" onClick={() => void handleStartCommand()} disabled={connectingAgent !== null || pickingWorkspace}>
-            Run
-          </button>
-        ) : (
-          <button className="btn btn-danger mission-submit" onClick={handleStop}>
-            Stop
-          </button>
-        )}
       </div>
-
-      <main className="workspace-content">
-        {(deployArtifacts.length > 0 || deployErrorLog || reviewWarnings.length > 0) && (
-          <section className="results-card" aria-labelledby="results-heading">
-            <div className="results-header">
-              <div>
-                <h2 id="results-heading">Workspace results</h2>
-                {assetMeta && (
-                  <p className="result-meta" title={`${assetMeta.triangle_count.toLocaleString("en-US")} triangles · ${assetMeta.mesh_count} meshes`}>
-                    {assetMeta.mode === "scene" ? "Scene" : "Single asset"} for {PURPOSES[assetMeta.purpose ?? "game"]?.label ?? PURPOSES.game.label}
-                    {" · "}{assetMeta.dimensions_meters.map((value) => value.toFixed(2)).join(" × ")} m
-                    {assetMeta.decimated && " · Simplified to fit this use"}
-                  </p>
-                )}
-              </div>
-              {outputDir && (
-                <button type="button" className="btn btn-primary" onClick={handleOpenOutput}>
-                  Open Folder
-                </button>
-              )}
-            </div>
-
-            {deployArtifacts.length > 0 && (
-              <ul className="artifact-list" aria-label="Generated files">
-                {deployArtifacts.map((art) => (
-                  <li key={art.rel_path} className="artifact-item">
-                    <span className="artifact-kind">{art.kind.toUpperCase()}</span>
-                    <span className="artifact-name">{art.rel_path}</span>
-                    <span className="artifact-meta">
-                      {Math.max(1, Math.round(art.size_bytes / 1024))} KB · {art.verified ? "Verified" : "Saved"}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
-            {outputDir && <p className="result-path" title={outputDir}>{outputDir}</p>}
-            {reviewWarnings.map((warning, index) => (
-              <div className="result-warning" role="status" key={`${index}-${warning.summary}`}>
-                {warning.summary}
-                {warning.detail && (
-                  <details>
-                    <summary>Technical details</summary>
-                    <pre className="code-viewer">{warning.detail}</pre>
-                  </details>
-                )}
-              </div>
-            ))}
-            {deployErrorLog && (
-              <div className="result-error" role="alert">
-                <strong>{deployErrorLog.summary}</strong>
-                <span className="result-error-hint">Describe what to change below and select Refine, or select Run to try again.</span>
-                {deployErrorLog.detail && (
-                  <details>
-                    <summary>Technical details</summary>
-                    <pre className="code-viewer">{deployErrorLog.detail}</pre>
-                  </details>
-                )}
-              </div>
-            )}
-          </section>
-        )}
-
-        {workerTasks.length > 0 && (
-          <section className="refine-section" aria-labelledby="refine-heading">
-            <h2 id="refine-heading">Refine result</h2>
-            {workerTasks.map((task) => (
-              <form
-                key={task.id}
-                className="refine-form"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  void handleSendFeedback(task.id);
-                }}
-              >
-                {workerTasks.length > 1 && (
-                  <span className="role-tag" title="Commander’s suggested reasoning level">{AGENT_LABELS[task.agent]} · {task.assignedRole}{task.effort ? ` · ${task.effort.toUpperCase()}` : ""}</span>
-                )}
-                <input
-                  className="feedback-input"
-                  type="text"
-                  aria-label={`Refine ${AGENT_LABELS[task.agent]} output`}
-                  placeholder="Describe a change to this output"
-                  value={task.feedbackInput}
-                  onChange={(event) => {
-                    const feedbackInput = event.target.value;
-                    setWorkerTasks((previous) =>
-                      previous.map((item) => item.id === task.id ? { ...item, feedbackInput } : item),
-                    );
-                  }}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" && event.nativeEvent.isComposing) event.preventDefault();
-                  }}
-                />
-                <button type="submit" className="btn" disabled={isRunning || !task.feedbackInput.trim()}>
-                  Refine
-                </button>
-              </form>
-            ))}
-          </section>
-        )}
-
-        {!hasStarted && (
-          <div className="empty-state">
-            <span>Connect your agents, choose a workspace, and select Run.</span>
-          </div>
-        )}
-
-        {hasStarted && (
-          <details className="code-details">
-            <summary>Plan and generated code</summary>
-            <section className="worker-card">
-              <div className="panel-header">
-                <h2 className="panel-title">PLAN · {AGENT_LABELS[commander]}</h2>
-              </div>
-              <pre className="code-viewer">{commanderPlanLog}</pre>
-            </section>
-
-            {workerTasks.map((task) => (
-              <section key={task.id} className="worker-card">
-                <div className="panel-header">
-                  <h2 className="panel-title">
-                    {task.agent === commander ? "COMMANDER" : "WORKER"} · {AGENT_LABELS[task.agent]}
-                    <span className="role-tag">{task.assignedRole}</span>
-                  </h2>
-                  <button
-                    type="button"
-                    className="copy-btn"
-                    disabled={!task.output}
-                    onClick={() => handleCopyCode(task.id, task.output)}
-                  >
-                    {copiedAgent === task.id ? "Copied" : "Copy"}
-                  </button>
-                </div>
-                <pre className="code-viewer">{task.output}</pre>
-              </section>
-            ))}
-          </details>
-        )}
-      </main>
     </div>
   );
 }

@@ -995,3 +995,258 @@ body {
   padding: 4px 0 0;
   color: inherit;
 }
+
+/* Sidebar, library, and the home composer. */
+.app-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.sidebar {
+  width: 248px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 10px;
+  border-right: 1px solid var(--border-subtle);
+  background: rgba(10, 10, 14, 0.6);
+  min-height: 0;
+}
+
+.sidebar-new {
+  justify-content: center;
+}
+
+.sidebar-label {
+  margin: 8px 6px 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.library-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  align-content: start;
+  gap: 2px;
+}
+
+.library-list li {
+  position: relative;
+  display: flex;
+  align-items: center;
+  border-radius: 8px;
+}
+
+.library-list li:hover,
+.library-list li.active {
+  background: var(--bg-hover);
+}
+
+.library-item {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 8px 1fr;
+  column-gap: 8px;
+  align-items: center;
+  padding: 7px 8px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.library-item small {
+  grid-column: 2;
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+
+.library-title {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.library-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+
+.library-dot.done { background: #10b981; }
+.library-dot.failed { background: #f43f5e; }
+.library-dot.running { background: var(--accent-blue); }
+
+.library-delete {
+  visibility: hidden;
+  margin-right: 4px;
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.library-list li:hover .library-delete,
+.library-delete:focus-visible {
+  visibility: visible;
+}
+
+.library-delete:hover {
+  background: rgba(244, 63, 94, 0.15);
+  color: #fda4af;
+}
+
+.library-empty {
+  padding: 8px 10px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.sidebar-footer {
+  display: grid;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.sidebar-accounts,
+.sidebar-tools {
+  display: grid;
+  gap: 4px;
+}
+
+.sidebar-accounts .btn,
+.sidebar-tools .btn {
+  justify-content: flex-start;
+  width: 100%;
+  margin: 0;
+}
+
+.main-column {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.main-column.home {
+  justify-content: center;
+  overflow-y: auto;
+}
+
+.home-hero {
+  width: min(760px, 100% - 36px);
+  margin: 0 auto;
+  display: grid;
+  gap: 10px;
+  padding-bottom: 8vh;
+}
+
+.home-hero h1 {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.home-hero > p {
+  margin: 0 0 6px;
+  color: var(--text-secondary);
+  font-size: 13.5px;
+}
+
+.home-hero .feedback-bar,
+.home-hero .mission-box {
+  margin-left: 0;
+  margin-right: 0;
+}
+
+.home-hero .mission-box {
+  padding: 14px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+}
+
+.home-hero .mission-input {
+  flex-basis: 100%;
+}
+
+.home-hero .mission-input {
+  min-height: 72px;
+  font-size: 14.5px;
+}
+
+.home-examples {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.example-chip {
+  padding: 6px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.example-chip:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.team-anchor {
+  position: relative;
+  align-self: center;
+}
+
+.team-button {
+  white-space: nowrap;
+  font-size: 11.5px;
+}
+
+.team-menu {
+  position: absolute;
+  z-index: 6;
+  top: calc(100% + 8px);
+  left: 0;
+  width: min(520px, 80vw);
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  box-shadow: 0 12px 30px #0008;
+}
+
+.team-menu .agent-group {
+  flex-wrap: wrap;
+}
+
+.team-menu > .btn {
+  justify-self: end;
+}
