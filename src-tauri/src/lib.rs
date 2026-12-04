@@ -2239,23 +2239,41 @@ fn apply_smart_patch(target_path: &Path, extracted_code: &str) -> Result<(), Str
     })
 }
 
+/// Modules a Blender build script has no reason to import: processes, networking, and native calls.
+const BLOCKED_MODULES: [&str; 9] = [
+    "subprocess", "socket", "urllib", "requests", "http", "ftplib", "smtplib", "ctypes", "multiprocessing",
+];
+
+/// Calls that run commands or delete files. Matched as whole names, so `pos.system` does not count.
+const BLOCKED_CALLS: [&str; 6] = ["os.system", "os.popen", "os.remove", "os.unlink", "shutil.rmtree", "__import__"];
+
+/// Blocks scripts that import networking or process modules or delete files.
+///
+/// Modules are checked in import statements only: Blender node code is full of names such as
+/// `socket` (node sockets) and `requests`, and a module that is never imported cannot be used.
 fn blender_guard(code: &str) -> Option<String> {
-    [
-        "os.system",
-        "os.popen",
-        "os.remove",
-        "os.unlink",
-        "shutil.rmtree",
-        "subprocess",
-        "socket",
-        "urllib",
-        "requests",
-        "http.client",
-        "__import__",
-    ]
-    .into_iter()
-    .find(|token| code.contains(token))
-    .map(|token| format!("Generated Blender script contains a disallowed module or call: {token}."))
+    let blocked_module = |name: &str| {
+        let root = name.trim().split([' ', '.']).next().unwrap_or("");
+        BLOCKED_MODULES.contains(&root).then(|| root.to_string())
+    };
+    for statement in code.lines().flat_map(|line| line.split('#').next().unwrap_or("").split(';')) {
+        let statement = statement.trim();
+        let found = if let Some(names) = statement.strip_prefix("import ") {
+            names.split(',').find_map(blocked_module)
+        } else if let Some(rest) = statement.strip_prefix("from ") {
+            blocked_module(rest)
+        } else {
+            None
+        };
+        if let Some(module) = found {
+            return Some(format!("Generated Blender script imports a disallowed module: {module}."));
+        }
+    }
+    BLOCKED_CALLS.into_iter()
+        .find(|call| code.match_indices(call).any(|(index, _)| {
+            !code[..index].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_')
+        }))
+        .map(|call| format!("Generated Blender script contains a disallowed call: {call}."))
 }
 
 fn find_blender_executable() -> Option<PathBuf> {
@@ -3506,6 +3524,31 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("Failed to run Triduo");
+}
+
+#[cfg(test)]
+mod blender_guard_tests {
+    use super::blender_guard;
+
+    #[test]
+    fn node_sockets_and_comments_pass() {
+        let code = "import bpy\nfor socket in node.inputs:\n    socket.default_value = 1.0\n# requests from the mission\nlinks.new(a.outputs[0], b.inputs['Color'])\n";
+        assert_eq!(blender_guard(code), None);
+    }
+
+    #[test]
+    fn imports_of_blocked_modules_fail() {
+        for code in ["import socket", "import bpy, subprocess", "from urllib.request import urlopen", "    import http.client as h", "x = 1; import ctypes"] {
+            assert!(blender_guard(code).is_some(), "{code}");
+        }
+    }
+
+    #[test]
+    fn blocked_calls_fail_as_whole_names() {
+        assert!(blender_guard("import os\nos.system('dir')").is_some());
+        assert!(blender_guard("__import__('socket')").is_some());
+        assert_eq!(blender_guard("pos.system = 3"), None);
+    }
 }
 
 #[cfg(test)]
