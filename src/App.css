@@ -967,3 +967,31 @@ body {
 .setup-found .setup-mark { color: #34d399; }
 .setup-absent .setup-mark { color: #f87171; }
 .setup-absent { border-color: rgba(248, 113, 113, 0.35) !important; }
+
+/* Problems in plain words, with the raw log folded away. */
+.result-warning,
+.result-error {
+  display: grid;
+  gap: 4px;
+}
+
+.result-error-hint {
+  color: var(--text-secondary);
+}
+
+.result-warning details,
+.result-error details {
+  font-size: 11.5px;
+}
+
+.result-warning summary,
+.result-error summary {
+  cursor: pointer;
+  opacity: 0.8;
+}
+
+.result-warning details .code-viewer {
+  max-height: 8rem;
+  padding: 4px 0 0;
+  color: inherit;
+}

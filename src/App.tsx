@@ -397,7 +397,62 @@ function loadProviderSettings(): AllProviderSettings {
   return defaults;
 }
 const CLAUDE_PLAN_NOTICE = "Claude Code requires an eligible plan. Free plans can’t connect.";
-const MAX_RETRIES = 2;
+/** Repairs per run. Small slips in generated code nearly always clear within four tries. */
+const MAX_RETRIES = 4;
+/** Repairs by the same agent before another connected agent takes over the failing file. */
+const REPAIRS_BEFORE_HANDOFF = 2;
+
+/** A problem shown in plain words, with the raw log kept for "Technical details". */
+interface Notice {
+  summary: string;
+  detail?: string;
+}
+
+/** Explains a final verification failure in plain words. */
+function failureSummary(message: string, file: string | null, repairs: number) {
+  const where = file ? ` in ${file}` : "";
+  const tries = repairs ? ` after ${repairs} automatic fix${repairs === 1 ? "" : "es"}` : "";
+  if (/blender/i.test(message)) return `The 3D script${where} still had a bug${tries}, so Triduo could not build the model.`;
+  if (/invalid generated output|correction/i.test(message)) return `The AI's reply could not be turned into files${tries}.`;
+  if (/test/i.test(message)) return `The project's tests still failed${tries}.`;
+  if (/build|compile|install|npm|cargo|dotnet/i.test(message)) return `The project still did not build${where}${tries}.`;
+  return `Triduo could not finish this run${tries}: ${message}`;
+}
+
+/** The generated file at `path`, read from the workers' fenced output blocks. */
+function generatedFile(tasks: WorkerTask[], path: string): string | null {
+  const wanted = path.replace(/\\/g, "/").toLowerCase();
+  for (const { output } of tasks) {
+    for (const block of output.matchAll(/```[^\n]*\n([\s\S]*?)```/g)) {
+      const [first, ...rest] = block[1].replace(/^(?:[ \t]*\r?\n)+/, "").split("\n");
+      const header = first.match(/file(?:path)?:[ \t]*([^\s*]+)/);
+      if (header && header[1].replace(/^[`"]|[`"]$/g, "").replace(/\\/g, "/").toLowerCase() === wanted) return rest.join("\n");
+    }
+  }
+  return null;
+}
+
+/**
+ * The lines around the failing line of `file`, numbered, so the repairing agent sees the exact code
+ * the error points at. Reads Python ("line 12"), TypeScript ("(12,5)"), and compiler (":12:5") styles.
+ */
+function errorExcerpt(tasks: WorkerTask[], file: string | null, log: string | null) {
+  if (!file || !log) return "";
+  const contents = generatedFile(tasks, file);
+  const name = file.replace(/\\/g, "/").split("/").pop() ?? "";
+  // A search-and-replace patch does not hold the whole file, so its line numbers would not match.
+  if (!contents || !name || contents.includes("<<<<<<< SEARCH")) return "";
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const hits = [...log.matchAll(new RegExp(`${escaped}["']?(?:, line |\\(|:)(\\d+)`, "g"))];
+  const line = Number(hits[hits.length - 1]?.[1]);
+  if (!line) return "";
+  const lines = contents.split("\n");
+  const start = Math.max(1, line - 10);
+  const end = Math.min(lines.length, line + 10);
+  const excerpt = lines.slice(start - 1, end)
+    .map((text, index) => `${start + index === line ? ">>" : "  "} ${String(start + index).padStart(5)} | ${text}`).join("\n");
+  return `[Code Around Line ${line} of ${file}]\n${excerpt}`;
+}
 const CORRECTION_FORMAT_ERROR_PREFIX = "Invalid correction response: ";
 const FILE_RULE = [
   "Return one Markdown code block per file and leave file writes to Triduo.",
@@ -604,15 +659,21 @@ function lastErrorLine(log: string | null) {
   return (lines[lines.length - 1] ?? "").slice(0, 300);
 }
 
-/** Asks the agent that wrote the failing file to fix a verification error. */
+/** Asks an agent, by default the one that wrote the failing file, to fix a verification error. */
 function repairRequest(
   operation: Operation, context: { mission: string; workspaceDir: string | null }, tasks: WorkerTask[], task: WorkerTask, result: DeployResult,
+  agent: AgentType = task.agent,
 ) {
   return (retryNote = "") => requestAgent(
-    operation, task.agent,
-    `Fix the reported verification error. ${FILE_RULE}\nReturn the changed file blocks only. If the entire output was malformed, regenerate every file block for the affected task.${retryNote}`,
-    [context.mission, result.failed_file ? `[Affected File]\n${result.failed_file}` : "", `[Verification Error]\n${result.error_log}`]
-      .filter(Boolean).join("\n\n"),
+    operation, agent,
+    `Fix the reported verification error. ${FILE_RULE}\nReturn the changed file blocks only. If the entire output was malformed, regenerate every file block for the affected task. ` +
+      `Fix the cause, and check the rest of the file for the same mistake.${retryNote}`,
+    [
+      context.mission,
+      result.failed_file ? `[Affected File]\n${result.failed_file}` : "",
+      `[Verification Error]\n${result.error_log}`,
+      errorExcerpt(tasks, result.failed_file, result.error_log),
+    ].filter(Boolean).join("\n\n"),
     context.workspaceDir,
     JSON.stringify(tasks.map(({ agent, assignedRole, output }) => ({ agent, assignedRole, output }))),
     task.effort ?? "medium",
@@ -686,8 +747,8 @@ function App() {
   const [deployArtifacts, setDeployArtifacts] = useState<GeneratedArtifact[]>([]);
   const [assetMeta, setAssetMeta] = useState<AssetMeta | null>(null);
   const [outputDir, setOutputDir] = useState("");
-  const [deployErrorLog, setDeployErrorLog] = useState<string | null>(null);
-  const [reviewWarnings, setReviewWarnings] = useState<string[]>([]);
+  const [deployErrorLog, setDeployErrorLog] = useState<Notice | null>(null);
+  const [reviewWarnings, setReviewWarnings] = useState<Notice[]>([]);
   const [isRunning, setIsRunning] = useState(false);
   const [totalSeconds, setTotalSeconds] = useState<number | null>(null);
   const [copiedAgent, setCopiedAgent] = useState<number | null>(null);
@@ -910,16 +971,18 @@ function App() {
     }
   }
 
-  function warn(context: RunContext, message: string) {
-    context.report.warnings.push(message);
-    setReviewWarnings((warnings) => [...warnings, message]);
+  /** Records a step that did not complete; the user sees the summary and can open the details. */
+  function warn(context: RunContext, summary: string, error?: unknown) {
+    const detail = error === undefined ? undefined : errorMessage(error);
+    context.report.warnings.push(detail ? `${summary} ${detail}` : summary);
+    setReviewWarnings((warnings) => [...warnings, { summary, detail }]);
   }
 
-  function showError(error: unknown) {
+  function showError(error: unknown, summary?: string) {
     const message = errorMessage(error);
     setStepStage("error");
-    setDeployErrorLog(message);
-    setStatus(message);
+    setDeployErrorLog({ summary: summary ?? `Triduo could not finish this run: ${message.split(/\r?\n/)[0].slice(0, 200)}`, detail: message });
+    setStatus(summary ?? message);
   }
 
   function deploy(operation: Operation, context: RunContext, tasks: WorkerTask[], visualRevision = false) {
@@ -1072,11 +1135,12 @@ function App() {
   ): Promise<void> {
     let tasks = initialTasks;
     const { report } = context;
+    const repairsByTask = new Map<number, number>();
     for (let attempt = 0; attempt <= MAX_RETRIES && !operation.stopped; attempt += 1) {
       enterPhase(report, "verify");
       setStepStage("deploying");
       setDeployErrorLog(null);
-      setStatus(attempt === 0 ? "Writing files and verifying the workspace…" : `Verifying repair ${attempt}/${MAX_RETRIES}…`);
+      setStatus(attempt === 0 ? "Writing files and verifying the workspace…" : `Checking the fix (${attempt}/${MAX_RETRIES})…`);
       const result = await deploy(operation, context, tasks);
       context.appliedFiles = result.applied_files;
 
@@ -1100,7 +1164,7 @@ function App() {
           } catch (error) {
             if (!operation.stopped) {
               report.visualReview = "failed";
-              warn(context, `Visual review or rebuild incomplete. ${errorMessage(error)}`);
+              warn(context, "The visual check could not finish, so the last verified build was kept.", error);
             }
           }
         } else if (webReviewsLeft > 0 && result.web_preview) {
@@ -1131,7 +1195,7 @@ function App() {
           } catch (error) {
             if (!operation.stopped) {
               report.webReview = "failed";
-              warn(context, `Web review incomplete. ${errorMessage(error)}`);
+              warn(context, "The page check in the browser could not finish; the page itself was built.", error);
             }
           }
         }
@@ -1152,18 +1216,23 @@ function App() {
       if (!task || !result.error_log || attempt === MAX_RETRIES) {
         report.outcome = "failed";
         report.error = [result.message, result.failed_file, result.error_log].filter(Boolean).join(" · ");
-        showError(result.error_log || result.message);
-        setStatus(result.message);
+        showError(result.error_log || result.message, failureSummary(result.message, result.failed_file, attempt));
         return;
       }
 
+      // The same slip can stump the agent that made it, so after two tries another connected agent takes over.
+      const triesOnFile = (repairsByTask.get(repairIndex) ?? 0) + 1;
+      repairsByTask.set(repairIndex, triesOnFile);
+      const helper = triesOnFile > REPAIRS_BEFORE_HANDOFF
+        ? [commander, ...participants].find((agent) => agent !== task.agent && cliReady[agent]) ?? task.agent
+        : task.agent;
       report.repairs += 1;
-      report.buildNotes.push(`Repair ${attempt + 1}${result.failed_file ? ` (${result.failed_file})` : ""}: ` +
-        `${result.message} · ${lastErrorLine(result.error_log)}`);
+      report.buildNotes.push(`Repair ${attempt + 1}${result.failed_file ? ` (${result.failed_file})` : ""}` +
+        `${helper !== task.agent ? ` by ${AGENT_LABELS[helper]}` : ""}: ${result.message} · ${lastErrorLine(result.error_log)}`);
       enterPhase(report, "repair");
       setStepStage("coding");
-      setStatus(`Repair ${attempt + 1}/${MAX_RETRIES} · ${AGENT_LABELS[task.agent]} is addressing verification errors…`);
-      const requestRepair = repairRequest(operation, context, tasks, task, result);
+      setStatus(`Polishing · ${AGENT_LABELS[helper]} is fixing a small bug${result.failed_file ? ` in ${result.failed_file}` : ""} (${attempt + 1}/${MAX_RETRIES})…`);
+      const requestRepair = repairRequest(operation, context, tasks, task, result, helper);
       if (result.message === "Invalid generated output") {
         const correction = await requestRepair();
         if (operation.stopped) return;
@@ -1199,7 +1268,7 @@ function App() {
       const reviewed = await mergeCorrections([...tasks, reviewTask], reply, tasks.length);
       return reviewed.filter((task) => task.id !== reviewTask.id || task.output.trim());
     } catch (error) {
-      if (!operation.stopped) warn(context, `Cross-review incomplete. ${errorMessage(error)}`);
+      if (!operation.stopped) warn(context, "The cross-check between agents could not finish; the build went on without it.", error);
       return tasks;
     }
   }
@@ -2019,13 +2088,27 @@ function App() {
               </ul>
             )}
             {outputDir && <p className="result-path" title={outputDir}>{outputDir}</p>}
-            {reviewWarnings.map((warning) => (
-              <p className="result-warning" role="status" key={warning}>{warning}</p>
+            {reviewWarnings.map((warning, index) => (
+              <div className="result-warning" role="status" key={`${index}-${warning.summary}`}>
+                {warning.summary}
+                {warning.detail && (
+                  <details>
+                    <summary>Technical details</summary>
+                    <pre className="code-viewer">{warning.detail}</pre>
+                  </details>
+                )}
+              </div>
             ))}
             {deployErrorLog && (
               <div className="result-error" role="alert">
-                <strong>Verification failed</strong>
-                <pre className="code-viewer">{deployErrorLog}</pre>
+                <strong>{deployErrorLog.summary}</strong>
+                <span className="result-error-hint">Describe what to change below and select Refine, or select Run to try again.</span>
+                {deployErrorLog.detail && (
+                  <details>
+                    <summary>Technical details</summary>
+                    <pre className="code-viewer">{deployErrorLog.detail}</pre>
+                  </details>
+                )}
               </div>
             )}
           </section>
