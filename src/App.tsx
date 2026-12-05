@@ -295,6 +295,16 @@ interface Operation {
   stopped: boolean;
   startedAt: number;
   providers: AllProviderSettings;
+  speed: RunSpeed;
+}
+
+/** Fast trades the extra review rounds and higher effort for a quicker result; Quality keeps them. */
+type RunSpeed = "fast" | "quality";
+const SPEED_KEY = "triduo.speed";
+
+/** How many times a run screenshots or renders its result and asks for corrections. */
+function reviewRounds(operation: Operation) {
+  return operation.speed === "fast" ? 1 : REVIEW_ROUNDS;
 }
 
 const AGENT_LABELS: Record<AgentType, string> = {
@@ -740,7 +750,8 @@ function payloadOf(tasks: WorkerTask[]): [AgentType, string][] {
 
 function settingsFor(operation: Operation, agent: AgentType, plannedEffort?: ReasoningEffort) {
   const { model, effort, fast } = operation.providers[agent];
-  return { model: model || undefined, effort: effort === "auto" ? plannedEffort : effort, fast };
+  const chosen = effort === "auto" ? (operation.speed === "fast" ? "low" : plannedEffort) : effort;
+  return { model: model || undefined, effort: chosen, fast };
 }
 
 function requestAgent(
@@ -851,6 +862,9 @@ function App() {
   });
   const detectedPurpose = detectPurpose(mission);
   const missionPurpose: Purpose = purposeChoice === "auto" ? detectedPurpose ?? "game" : purposeChoice;
+  const [speed, setSpeed] = useState<RunSpeed>(() => {
+    try { return localStorage.getItem(SPEED_KEY) === "fast" ? "fast" : "quality"; } catch { return "quality"; }
+  });
   const [workspacePath, setWorkspacePath] = useState("");
   const [pickingWorkspace, setPickingWorkspace] = useState(false);
   const [cliReady, setCliReady] = useState<Record<AgentType, boolean>>({
@@ -1060,7 +1074,7 @@ function App() {
   /** A run registration for example work outside a build, so its agent call and browser can be stopped. */
   function exampleOperation(): Operation {
     const id = crypto.randomUUID();
-    return { id, registered: invoke<void>("begin_run", { runId: id }), stopped: false, startedAt: performance.now(), providers };
+    return { id, registered: invoke<void>("begin_run", { runId: id }), stopped: false, startedAt: performance.now(), providers, speed: "quality" };
   }
 
   function endExampleOperation(operation: Operation) {
@@ -1495,6 +1509,12 @@ function App() {
   }, [purposeChoice]);
 
   useEffect(() => {
+    try { localStorage.setItem(SPEED_KEY, speed); } catch {
+      // Keep the choice for this window.
+    }
+  }, [speed]);
+
+  useEffect(() => {
     try { localStorage.setItem(PROVIDER_SETTINGS_KEY, JSON.stringify(providers)); } catch {
       // Keep the selection active in this window.
     }
@@ -1512,6 +1532,7 @@ function App() {
       stopped: false,
       startedAt: performance.now(),
       providers,
+      speed,
     };
     activeOperation.current = operation;
     setFastMenuOpen(false);
@@ -1568,14 +1589,15 @@ function App() {
 
   async function critiqueAsset(
     context: RunContext, tasks: WorkerTask[], result: DeployResult, operation: Operation, feedback?: string,
-    roundsLeft = REVIEW_ROUNDS,
+    roundsLeft = reviewRounds(operation),
   ): Promise<string> {
     const sources = result.blender_sources;
     const owner = tasks[sources[0].owner];
-    const recheck = roundsLeft < REVIEW_ROUNDS;
+    const rounds = reviewRounds(operation);
+    const recheck = roundsLeft < rounds;
     // The last round only judges the corrected build, so every rebuild is checked once more.
     const finalCheck = recheck && roundsLeft === 1;
-    const round = REVIEW_ROUNDS - roundsLeft + 1;
+    const round = rounds - roundsLeft + 1;
     enterPhase(context.report, "visual");
     setStatus(finalCheck
       ? `Visual review · ${AGENT_LABELS[owner.agent]} is making the final check of the corrected Blender views…`
@@ -1699,7 +1721,8 @@ function App() {
   }
 
   async function runAutoDeploy(
-    context: RunContext, initialTasks: WorkerTask[], operation: Operation, feedback?: string, webReviewsLeft = REVIEW_ROUNDS,
+    context: RunContext, initialTasks: WorkerTask[], operation: Operation, feedback?: string,
+    webReviewsLeft = reviewRounds(operation),
   ): Promise<void> {
     let tasks = initialTasks;
     const { report } = context;
@@ -1764,9 +1787,9 @@ function App() {
           // A correction goes through the usual verification and repair loop, then the next round
           // screenshots the corrected page, so a fix that breaks the layout is caught too.
           enterPhase(report, "visual");
-          const recheck = webReviewsLeft < REVIEW_ROUNDS;
+          const recheck = webReviewsLeft < reviewRounds(operation);
           const finalCheck = recheck && webReviewsLeft === 1;
-          const round = REVIEW_ROUNDS - webReviewsLeft + 1;
+          const round = reviewRounds(operation) - webReviewsLeft + 1;
           try {
             const revised = await reviewWebPage(context, tasks, operation, feedback, recheck, finalCheck);
             if (operation.stopped) return;
@@ -2000,6 +2023,10 @@ function App() {
           "Triduo's visual review checks the camera view in flat gray, so plain shapes hidden by darkness or fog will be sent back.",
         "Choose effort for each worker and review_effort for cross-file and visual review. Use low for routine work and quick drafts, medium for standard implementation, high for genuinely complex work, and xhigh only when the mission calls for unusually deep reasoning. Avoid raising effort across the whole run for a single hard task.",
         "Balance parallel tasks by expected completion time, accounting for the selected models and requested effort. Treat Gemini as the usual fast choice for large output and start Claude with a smaller, clearly bounded task. Give the largest or most complex task to the fastest suitable agent.",
+        operation.speed === "fast"
+          ? "This is a Fast run: the user wants a good result quickly rather than the most polished one. Use low effort and review_effort. " +
+            "Spread the work across every allowed agent in parallel with depends_on [], keep each worker's output compact, and for Blender prefer simple procedural materials and fewer, well-placed details over exhaustive set dressing."
+          : "",
       ].filter(Boolean).join("\n");
       const plan = await requestAgent(operation, commander, instructions, brief, context.workspaceDir, null, "medium");
       if (operation.stopped) return report;
@@ -2312,6 +2339,17 @@ function App() {
               <button type="button" className="btn" onClick={() => setTeamOpen(false)}>Done</button>
             </div>
           )}
+        </div>
+        <div className="speed-toggle" role="group" aria-label="Speed or quality">
+          {(["fast", "quality"] as const).map((choice) => (
+            <button key={choice} type="button" aria-pressed={speed === choice} disabled={isRunning}
+              title={choice === "fast"
+                ? "Fast: one review round and lighter effort, for a quicker result"
+                : "Quality: up to three review rounds and the effort each task needs"}
+              onClick={() => setSpeed(choice)}>
+              {choice === "fast" ? "Fast" : "Quality"}
+            </button>
+          ))}
         </div>
         <label className="purpose-picker" title={PURPOSES[missionPurpose].description}>
           <span>For</span>
