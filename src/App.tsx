@@ -317,7 +317,6 @@ const AGENT_LABELS: Record<AgentType, string> = {
 
 const ALL_AGENTS: AgentType[] = ["gemini", "chatgpt", "claude"];
 const PROVIDER_SETTINGS_KEY = "triduo.provider-settings";
-const PURPOSE_KEY = "triduo.purpose";
 const SIDEBAR_KEY = "triduo.sidebar-open";
 
 /** One run in the library, as the sidebar lists it. */
@@ -395,7 +394,6 @@ function prerequisitesFor(text: string): Prerequisite["id"][] {
 
 /** What a Blender result is for. It sets the triangle limits and how much detail the agents aim for. */
 type Purpose = "mobile" | "game" | "film";
-type PurposeChoice = Purpose | "auto";
 
 const PURPOSES: Record<Purpose, { label: string; description: string; asset: number; scene: number; guidance: string }> = {
   mobile: {
@@ -430,8 +428,31 @@ function detectPurpose(text: string): Purpose | null {
   return null;
 }
 
-function parsePurposeChoice(value: unknown): PurposeChoice {
-  return value === "mobile" || value === "game" || value === "film" ? value : "auto";
+/** The commander's account of each purpose, so it can match the request to one. */
+function describePurpose(purpose: Purpose) {
+  const { label, asset, scene, guidance } = PURPOSES[purpose];
+  return `${purpose} (${label}): a single asset up to ${asset.toLocaleString("en-US")} triangles, a scene up to ${scene.toLocaleString("en-US")}. ${guidance}`;
+}
+
+/**
+ * What the commander reads about the result's purpose: the one a benchmark fixes, or all three to choose
+ * from when the request decides it.
+ */
+function purposeRules(fixed: Purpose | null): string[] {
+  if (fixed) return [`A 3D result in this run is for ${describePurpose(fixed)} Pass this purpose and its triangle limits to every 3D worker.`];
+  return [
+    "For a 3D result, choose what it is for from the request. The purposes and their triangle limits are:",
+    ...(Object.keys(PURPOSES) as Purpose[]).map((purpose) => `- ${describePurpose(purpose)}`),
+    "Choose mobile when the request names Roblox, phones, or mobile games; film for a cinematic shot, poster, wallpaper, illustration, or anything only meant to be rendered and viewed; " +
+      "and game for a game asset or scene on PC, console, or an engine such as Unity or Unreal, and whenever the request does not say. A request written in another language follows the same rules.",
+    'Write the choice as "purpose" in the delegation JSON, or for a direct Blender script as its first line: # purpose: <mobile, game, or film>. Pass the chosen purpose, its guidance, and its triangle limits to every 3D worker.',
+  ];
+}
+
+/** The purpose the commander chose in its plan, if it named one. */
+function plannedPurpose(plan: string): Purpose | null {
+  const match = plan.match(/"purpose"\s*:\s*"(mobile|game|film)"/i) ?? plan.match(/^[ \t]*#[ \t]*purpose:[ \t]*(mobile|game|film)\b/im);
+  return match ? match[1].toLowerCase() as Purpose : null;
 }
 const PROVIDER_NAMES: Record<AgentType, string> = { gemini: "Gemini", chatgpt: "ChatGPT", claude: "Claude" };
 
@@ -859,11 +880,6 @@ function LightningIcon() {
 
 function App() {
   const [mission, setMission] = useState("");
-  const [purposeChoice, setPurposeChoice] = useState<PurposeChoice>(() => {
-    try { return parsePurposeChoice(localStorage.getItem(PURPOSE_KEY)); } catch { return "auto"; }
-  });
-  const detectedPurpose = detectPurpose(mission);
-  const missionPurpose: Purpose = purposeChoice === "auto" ? detectedPurpose ?? "game" : purposeChoice;
   const [speed, setSpeed] = useState<RunSpeed>(() => {
     try { return localStorage.getItem(SPEED_KEY) === "fast" ? "fast" : "quality"; } catch { return "quality"; }
   });
@@ -1498,12 +1514,6 @@ function App() {
   }, []);
 
   useEffect(() => {
-    try { localStorage.setItem(PURPOSE_KEY, purposeChoice); } catch {
-      // Keep the choice for this window.
-    }
-  }, [purposeChoice]);
-
-  useEffect(() => {
     try { localStorage.setItem(SPEED_KEY, speed); } catch {
       // Keep the choice for this window.
     }
@@ -1940,21 +1950,23 @@ function App() {
     setDraftExamples([]);
     setSuggestions([]);
     setDraftOpen(false);
-    await runMission(goal, workspacePath.trim() || null, missionPurpose, false, undefined, drafts);
+    await runMission(goal, workspacePath.trim() || null, null, false, undefined, drafts);
   }
 
   /** Plans, builds, verifies, and reviews one mission, and reports what happened. */
   async function runMission(
-    goal: string, workspaceDir: string | null, purpose: Purpose, quiet = false, agreed?: ExampleConflict[], drafts: DraftExample[] = [],
+    goal: string, workspaceDir: string | null, purpose: Purpose | null, quiet = false, agreed?: ExampleConflict[], drafts: DraftExample[] = [],
   ): Promise<RunReport> {
     const report = newRunReport();
-    const context: RunContext = { mission: goal, workspaceDir, appliedFiles: {}, purpose, report, quiet, draftExamples: drafts };
+    // Without a fixed purpose the commander chooses one in its plan; the request's own words are the fallback.
+    const context: RunContext = {
+      mission: goal, workspaceDir, appliedFiles: {}, purpose: purpose ?? detectPurpose(goal) ?? "game", report, quiet, draftExamples: drafts,
+    };
     // Each run from the composer is a new library entry; benchmark runs stay out of the library.
     const identity = quiet ? null : { id: `run-${Date.now()}`, startedAt: new Date().toISOString() };
     runIdentity.current = identity;
     setCurrentRunId(identity?.id ?? null);
     setTeamOpen(false);
-    const limits = PURPOSES[purpose];
     lastContext.current = context;
     const operation = startOperation("planning");
     enterPhase(report, "plan");
@@ -2005,11 +2017,11 @@ function App() {
         "For a 3D worker, request complete Blender Python code using import bpy. Coordinate units, placement, connection points, and scene ownership up front so workers can model independently whenever possible.",
         "Triduo installs dependencies, builds, and runs each project's standard test command (npm test, cargo test, pytest, or dotnet test), and sends failures back for repair. For software, have the owning worker include focused automated tests for the core behavior.",
         "Triduo opens a web page (an index.html, built first when package.json has a build script) in a browser and reviews a screenshot and the console. For a web project, have the owning worker include the page entry and its styling.",
-        `Triduo treats Blender output that defines a camera as a cinematic scene: it keeps its layout and up to ${limits.scene.toLocaleString("en-US")} triangles, and previews through that camera with the scene lighting. ` +
-          `Output without a camera is a single asset: Triduo centers it on the floor and reduces it to ${limits.asset.toLocaleString("en-US")} triangles. For an environment or shot, assign one worker to create the camera.`,
-        `${limits.guidance} Pass this purpose and the triangle limits to every 3D worker.`,
+        ...purposeRules(purpose),
+        "Triduo treats Blender output that defines a camera as a cinematic scene: it keeps its layout up to the purpose's scene limit, and previews through that camera with the scene lighting. " +
+          "Output without a camera is a single asset: Triduo centers it on the floor and reduces it to the purpose's asset limit. For an environment or shot, assign one worker to create the camera.",
         "The triangle limit is shared by every Blender script in the run. Above it, Triduo decimates every mesh evenly, which blurs the hero subject along with the fill. " +
-          `For a scene, aim for about ${(limits.scene / 2).toLocaleString("en-US")} triangles in total: give each worker an explicit share in its prompt, spend most of it where the camera looks, ` +
+          "For a scene, aim for about half the purpose's scene limit in total: give each worker an explicit share in its prompt, spend most of it where the camera looks, " +
           "and keep repeated fill such as trees, rocks, and grass low-poly or instanced from one low-poly source.",
         "For a Blender scene, ask each worker for production-level detail in what the camera sees: facades with windows, frames, trims, and fixtures rather than plain boxes; " +
           "a filled background so the view does not end at a blank wall or empty space; procedural node materials with surface variation such as brick, tile, wood grain, wear, and grime instead of flat colors; " +
@@ -2025,6 +2037,7 @@ function App() {
       const plan = await requestAgent(operation, commander, instructions, brief, context.workspaceDir, null, "medium");
       if (operation.stopped) return report;
       setCommanderPlanLog(plan);
+      if (!purpose) context.purpose = plannedPurpose(plan) ?? context.purpose;
 
       const delegation = parseDelegation(plan, participants, goal);
       context.reviewEffort = delegation?.reviewEffort;
@@ -2315,16 +2328,6 @@ function App() {
             </button>
           ))}
         </div>
-        <label className="purpose-picker" title={PURPOSES[missionPurpose].description}>
-          <span>For</span>
-          <select value={purposeChoice} disabled={isRunning} aria-label="What is it for?"
-            onChange={(event) => setPurposeChoice(parsePurposeChoice(event.target.value))}>
-            <option value="auto">Auto · {PURPOSES[detectedPurpose ?? "game"].label}</option>
-            {(Object.keys(PURPOSES) as Purpose[]).map((purpose) => (
-              <option key={purpose} value={purpose}>{PURPOSES[purpose].label}</option>
-            ))}
-          </select>
-        </label>
         {totalSeconds !== null && (
           <span className="run-timer">
             Total time <strong>{formatDuration(totalSeconds)}</strong>

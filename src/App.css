@@ -817,16 +817,6 @@ body {
 .benchmark-fail, .benchmark-report small.benchmark-fail { color: var(--accent-rose); }
 
 /* What a Blender result is for: sets its weight and detail. */
-.purpose-picker {
-  align-self: center;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--text-secondary);
-  font-size: 11.5px;
-  white-space: nowrap;
-}
-
 .speed-toggle {
   align-self: center;
   display: inline-flex;
@@ -856,17 +846,6 @@ body {
 
 .speed-toggle button:disabled {
   cursor: default;
-}
-
-.purpose-picker select {
-  max-width: 220px;
-  height: 28px;
-  padding: 0 8px;
-  background: var(--bg-elevated, var(--bg-surface));
-  color: var(--text-primary);
-  border: 1px solid var(--border-strong);
-  border-radius: 7px;
-  font: inherit;
 }
 
 /* Programs Triduo uses, and which are missing. */
