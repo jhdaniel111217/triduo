@@ -1,6 +1,6 @@
 {
   "productName": "Triduo",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "identifier": "com.triduo.app",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -34,6 +34,18 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDExNDVDQThBODgxRDVBRjMKUldUeldoMklpc3BGRVY1YlN1MklPYS9XWkx4YXg5Ti9GR3JXNHFyeVk5Z2orYW5OQnlSM3RSVG0K",
+      "endpoints": [
+        "https://github.com/jhdaniel111217/triduo-releases/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

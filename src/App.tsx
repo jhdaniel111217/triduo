@@ -3,6 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { join } from "@tauri-apps/api/path";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { relaunch } from "@tauri-apps/plugin-process";
+import { check, type Update } from "@tauri-apps/plugin-updater";
 import "./App.css";
 
 type AgentType = "gemini" | "chatgpt" | "claude";
@@ -938,6 +940,9 @@ function App() {
     try { return localStorage.getItem(SIDEBAR_KEY) !== "false"; } catch { return true; }
   });
   const [teamOpen, setTeamOpen] = useState(false);
+  /** A newer Triduo release, found when the app opens. */
+  const [update, setUpdate] = useState<Update | null>(null);
+  const [updating, setUpdating] = useState(false);
   const teamAnchor = useRef<HTMLDivElement>(null);
   const [library, setLibrary] = useState<RunSummary[]>([]);
   const [currentRunId, setCurrentRunId] = useState<string | null>(null);
@@ -968,6 +973,27 @@ function App() {
   const isHome = !hasStarted && currentRunId === null;
   const teamSummary = [commander, ...otherWorkers.filter((agent) => agent !== commander)]
     .map((agent) => PROVIDER_NAMES[agent]).join(" + ");
+
+  // Installed builds look for a newer release once at startup. Offline or a missing release is not an error.
+  useEffect(() => {
+    if (!import.meta.env.PROD) return;
+    let mounted = true;
+    check().then((found) => { if (mounted && found) setUpdate(found); }).catch(() => {});
+    return () => { mounted = false; };
+  }, []);
+
+  async function installUpdate() {
+    if (!update || isRunning || updating) return;
+    setUpdating(true);
+    setStatus(`Downloading Triduo ${update.version}… Triduo restarts when it is installed.`);
+    try {
+      await update.downloadAndInstall();
+      await relaunch();
+    } catch (error) {
+      setUpdating(false);
+      setStatus(`The update could not be installed: ${errorMessage(error)}`);
+    }
+  }
 
   useEffect(() => {
     if (!teamOpen) return;
@@ -2472,6 +2498,12 @@ function App() {
               {status}
             </span>
           </div>
+          {update && (
+            <button type="button" className="update-button" disabled={isRunning || updating} onClick={() => void installUpdate()}
+              title={isRunning ? "Available when the current run ends" : `Install Triduo ${update.version} and restart`}>
+              {updating ? "Updating…" : `Update to ${update.version}`}
+            </button>
+          )}
         </div>
 
         <div className="topbar-actions">

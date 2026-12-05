@@ -4045,6 +4045,8 @@ async fn execute_cli_step(
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .manage(GoogleConnection::default())
         .manage(ClaudeLogin::default())
         .manage(DeploymentLock::default())

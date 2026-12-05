@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "updater",
+  "description": "Lets the main window check for, install, and restart into a new Triduo version",
+  "windows": ["main"],
+  "permissions": ["updater:default", "process:allow-restart"]
+}
