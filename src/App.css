@@ -1316,3 +1316,52 @@ body {
   grid-template-columns: 1fr 1fr auto;
   gap: 8px;
 }
+
+/* A change that would break saved examples waits for the user's choice. */
+.conflict-card {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  border-radius: 12px;
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.conflict-card h2 {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.conflict-card ul {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.conflict-card li {
+  display: grid;
+  gap: 2px;
+}
+
+.conflict-change {
+  color: var(--text-secondary);
+}
+
+.conflict-reason {
+  color: #fcd34d;
+}
+
+.conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.example-pending {
+  display: block;
+  margin-top: 4px;
+  color: var(--text-secondary);
+}

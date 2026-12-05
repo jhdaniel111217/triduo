@@ -269,9 +269,11 @@ const CHECK_HARNESS: &str = r#"(() => {
     if (key === "Enter") el.form?.requestSubmit?.();
     await wait(150);
   }
-  async function text(target) {
+  // Synchronous, so a check works whether or not it awaits text().
+  function text(target) {
     if (target === undefined) return document.body.innerText;
-    const el = await find(target);
+    const el = lookup(target);
+    if (!el) throw new Error(`Could not find "${target}" on the page.`);
     return el.value !== undefined && el.matches("input, textarea, select") ? String(el.value) : (el.innerText ?? el.textContent ?? "");
   }
   const num = (value) => {

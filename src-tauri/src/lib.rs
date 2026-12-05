@@ -4364,7 +4364,8 @@ mod tests {
             id: expected.to_string(),
             script: format!(
                 "await fill('Quantity', 3); await fill('Price', 4000); await click('Calculate'); await wait(500);\n\
-                 const total = num(await text('#t')); return {{ pass: total === {expected}, expected: '{expected}', actual: String(total) }};"
+                 const total = num(text('#t')); const again = num(await text('#t'));\n\
+                 return {{ pass: total === {expected} && again === total, expected: '{expected}', actual: String(total) }};"
             ),
         };
         let broken = web_preview::ExampleCheck { id: "missing".into(), script: "await click('Checkout');".into() };

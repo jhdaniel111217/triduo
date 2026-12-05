@@ -473,8 +473,26 @@ interface ExampleOutcome {
   actual: string;
 }
 
+/** A saved example that a requested change would make wrong, and what it should expect afterwards. */
+interface ExampleConflict {
+  id: string;
+  steps: string;
+  oldExpect: string;
+  reason: string;
+  expect: string;
+}
+
+const CONFLICT_RULE = [
+  "The user wants to change a project that has saved examples: acceptance checks the finished app must keep passing.",
+  "Decide which examples the requested change makes wrong. An example is wrong when the app, built exactly as the change asks, would give a different result for that example's steps.",
+  "Work out the numbers. Ignore examples whose result the change does not affect, such as a restyle that keeps the same behavior.",
+  'Reply with only a JSON array: [] when no example is wrong, otherwise [{"id":"example id","reason":"one short sentence","expect":"what the example should expect after the change, in the style of the old expectation"}].',
+].join("\n");
+
 const EXAMPLE_RULE = [
   "Write an automated check for the user's example. It runs inside the project's web page in a headless browser once the page has loaded, with empty storage.",
+  "First compare the example with the [Original Mission]. If the example's expected result contradicts what the mission asks for, for instance a total that leaves out a discount the mission requires, " +
+    "still write the check, but make its first line: // conflict: <one short sentence naming the mission rule it breaks>. Leave that line out when the example fits the mission or the mission does not say.",
   "Return only one ```js block holding the body of an async function. These helpers are available:",
   "find(target), fill(target, value), click(target), check(target, on = true), press(target, key), wait(ms),",
   "text(target?) returns an element's visible text or an input's value, or the whole page's text without a target, and num(text) returns the first number in text with commas removed.",
@@ -494,7 +512,8 @@ function examplesNote(examples: SavedExample[]) {
 /** The repair request for examples that stopped passing, with each fixed check script. */
 function examplesFailureLog(failed: SavedExample[]) {
   return "These saved examples failed in the browser. They are the user's acceptance criteria and their checks are fixed, " +
-    "so change the app until it behaves as each one describes.\n\n" +
+    "so change the app until it behaves as each one describes. Do not remove or weaken a feature that the mission or a refinement request asks for just to make an example pass; " +
+    "fix the code that computes or shows the result instead.\n\n" +
     failed.map(({ steps, expect, script, last }) =>
       `Example: when ${steps}\nExpected: ${expect}\nThe check expected ${last?.expected || "the described result"} but found ${last?.actual || "something else"}\n` +
       `Check script:\n${script}`).join("\n\n");
@@ -888,6 +907,10 @@ function App() {
   const [exampleSteps, setExampleSteps] = useState("");
   const [exampleExpect, setExampleExpect] = useState("");
   const [exampleBusy, setExampleBusy] = useState(false);
+  /** A new example that contradicts the original request, waiting for the user to keep or discard it. */
+  const [pendingExample, setPendingExample] = useState<{ example: SavedExample; reason: string } | null>(null);
+  /** Saved examples a requested change would break, and how to continue once the user agrees. */
+  const [exampleConflict, setExampleConflict] = useState<{ items: ExampleConflict[]; resume: () => void } | null>(null);
   const otherWorkers = ALL_AGENTS.filter((agent) => agent !== commander && enabledWorkers[agent]);
   const participants = commanderSelfWork ? [commander, ...otherWorkers] : otherWorkers;
   const canCrossReview = participants.length >= 2;
@@ -1043,49 +1066,158 @@ function App() {
   }
 
   /** Turns the user's example into a check, tries it on the current page, and saves it in the project. */
+  /**
+   * Turns an example into a check, tries it on the current page, and adds it to the project's examples.
+   * Returns the saved example, or the agent's reason when the example contradicts the original request.
+   */
+  async function createExample(operation: Operation, workspaceDir: string, steps: string, expect: string, missionText: string) {
+    const reply = await requestAgent(
+      operation, commander, EXAMPLE_RULE,
+      [`[Original Mission]\n${missionText || "Not recorded."}`, `[Example]\nWhen ${steps}\nExpect ${expect}`].join("\n\n"), workspaceDir,
+      workerTasks.length ? JSON.stringify(workerTasks.map(({ output }) => output)) : null, "low",
+    );
+    const script = (reply.match(/```(?:js|javascript)?[^\n]*\n([\s\S]*?)```/i)?.[1] ?? reply).trim();
+    if (!script) throw new Error("The agent did not write a check.");
+    const conflict = script.match(/^\s*\/\/\s*conflict:\s*(.+)$/im)?.[1].trim();
+    const [outcome] = await invoke<ExampleOutcome[]>("run_example_checks", {
+      runId: operation.id, workspaceDir, checks: [{ id: "new", script }],
+    });
+    const example: SavedExample = {
+      id: `ex-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, steps, expect, script, createdAt: new Date().toISOString(),
+      last: outcome ? { pass: outcome.pass, expected: outcome.expected, actual: outcome.actual, at: new Date().toISOString() } : undefined,
+    };
+    return { example, conflict };
+  }
+
+  async function storeExample(workspaceDir: string, example: SavedExample) {
+    const current = await invoke<SavedExample[]>("load_examples", { workspaceDir });
+    const list = [...(Array.isArray(current) ? current : []), example];
+    await invoke("save_examples", { workspaceDir, examples: list });
+    setExamples(list);
+  }
+
+  /** Reports a newly saved example; one the page does not meet yet is offered for Refine. */
+  function announceExample(example: SavedExample) {
+    if (example.last?.pass) {
+      setStatus("Saved example · It passes now, and Triduo will replay it after every change.");
+      return;
+    }
+    setStatus(`Saved example · The page does not match yet${example.last?.actual ? ` (found ${example.last.actual})` : ""}. Select Refine to fix the page.`);
+    const owner = workerTasks[pageOwner(workerTasks)];
+    if (owner) {
+      setWorkerTasks((tasks) => tasks.map((task) => task.id === owner.id && !task.feedbackInput.trim()
+        ? { ...task, feedbackInput: `Make the saved example pass: when ${example.steps}, expect ${example.expect}.` } : task));
+    }
+  }
+
+  /** Saves the example the form describes, unless it contradicts the original request; then the user decides. */
   async function addExample() {
     const steps = exampleSteps.trim();
     const expect = exampleExpect.trim();
     if (!steps || !expect || !outputDir || activeOperation.current || exampleBusy) return;
     const operation = exampleOperation();
     setExampleBusy(true);
+    setPendingExample(null);
     setStatus(`Saved example · ${AGENT_LABELS[commander]} is turning your example into a check…`);
     try {
       await operation.registered;
-      const reply = await requestAgent(
-        operation, commander, EXAMPLE_RULE, `[Example]\nWhen ${steps}\nExpect ${expect}`, outputDir,
-        workerTasks.length ? JSON.stringify(workerTasks.map(({ output }) => output)) : null, "low",
-      );
-      const script = (reply.match(/```(?:js|javascript)?[^\n]*\n([\s\S]*?)```/i)?.[1] ?? reply).trim();
-      if (!script) throw new Error("The agent did not write a check.");
-      const example: SavedExample = { id: `ex-${Date.now()}`, steps, expect, script, createdAt: new Date().toISOString() };
-      setStatus("Saved example · Trying it on the current page…");
-      const [outcome] = await invoke<ExampleOutcome[]>("run_example_checks", {
-        runId: operation.id, workspaceDir: outputDir, checks: [{ id: example.id, script }],
-      });
-      const saved: SavedExample = outcome
-        ? { ...example, last: { pass: outcome.pass, expected: outcome.expected, actual: outcome.actual, at: new Date().toISOString() } }
-        : example;
-      const list = [...examples, saved];
-      await invoke("save_examples", { workspaceDir: outputDir, examples: list });
-      setExamples(list);
+      const { example, conflict } = await createExample(operation, outputDir, steps, expect, lastContext.current?.mission ?? mission);
       setExampleSteps("");
       setExampleExpect("");
-      if (saved.last?.pass) {
-        setStatus("Saved example · It passes now, and Triduo will replay it after every change.");
-      } else {
-        setStatus(`Saved example · The page does not match yet${saved.last?.actual ? ` (found ${saved.last.actual})` : ""}. Select Refine to fix the page.`);
-        const owner = workerTasks[pageOwner(workerTasks)];
-        if (owner) {
-          setWorkerTasks((tasks) => tasks.map((task) => task.id === owner.id && !task.feedbackInput.trim()
-            ? { ...task, feedbackInput: `Make the saved example pass: when ${steps}, expect ${expect}.` } : task));
-        }
+      if (conflict) {
+        setPendingExample({ example, reason: conflict });
+        setStatus("Saved example · This example does not match your original request. Choose below whether to keep it.");
+        return;
       }
+      await storeExample(outputDir, example);
+      announceExample(example);
     } catch (error) {
       setStatus(`The example was not saved · ${errorMessage(error)}`);
     } finally {
       setExampleBusy(false);
       endExampleOperation(operation);
+    }
+  }
+
+  async function keepPendingExample() {
+    const pending = pendingExample;
+    if (!pending || !outputDir) return;
+    setPendingExample(null);
+    try {
+      await storeExample(outputDir, pending.example);
+      announceExample(pending.example);
+    } catch (error) {
+      setStatus(`The example was not saved · ${errorMessage(error)}`);
+    }
+  }
+
+  /**
+   * Asks the commander which saved examples a requested change would make wrong, with what each
+   * should expect afterwards, so a change and an example are never traded off silently.
+   */
+  async function findConflicts(operation: Operation, missionText: string, change: string, list: SavedExample[]): Promise<ExampleConflict[]> {
+    if (list.length === 0) return [];
+    const reply = await requestAgent(
+      operation, commander, CONFLICT_RULE,
+      [
+        `[Original Mission]\n${missionText}`,
+        `[Requested Change]\n${change}`,
+        `[Saved Examples]\n${JSON.stringify(list.map(({ id, steps, expect }) => ({ id, steps, expect })))}`,
+      ].join("\n\n"),
+      null, null, "low",
+    );
+    let items: unknown;
+    try {
+      items = JSON.parse(reply.match(/\[[\s\S]*\]/)?.[0] ?? "[]");
+    } catch {
+      return [];
+    }
+    if (!Array.isArray(items)) return [];
+    return items.flatMap((item) => {
+      const example = list.find(({ id }) => id === item?.id);
+      return example ? [{ id: example.id, steps: example.steps, oldExpect: example.expect, reason: String(item.reason ?? ""), expect: String(item.expect ?? "").trim() }] : [];
+    });
+  }
+
+  /** Removes examples the user agreed to change, before the change is built. */
+  async function retireExamples(workspaceDir: string, conflicts: ExampleConflict[]) {
+    const current = await invoke<SavedExample[]>("load_examples", { workspaceDir });
+    const list = (Array.isArray(current) ? current : []).filter(({ id }) => !conflicts.some((item) => item.id === id));
+    await invoke("save_examples", { workspaceDir, examples: list });
+    setExamples(list);
+  }
+
+  /** After the change is built, saves each changed example with its new expectation. */
+  async function renewExamples(operation: Operation, context: RunContext, workspaceDir: string, conflicts: ExampleConflict[], missionText: string) {
+    let failed = 0;
+    for (const item of conflicts.filter(({ expect }) => expect)) {
+      if (operation.stopped) return;
+      setStatus(`Saved examples · Updating "${item.steps}" to the new behavior…`);
+      try {
+        const { example } = await createExample(operation, workspaceDir, item.steps, item.expect, missionText);
+        await storeExample(workspaceDir, example);
+        if (!example.last?.pass) failed += 1;
+      } catch (error) {
+        failed += 1;
+        warn(context, `The example "${item.steps}" could not be updated; add it again if you still need it.`, error);
+      }
+    }
+    const renewed = conflicts.filter(({ expect }) => expect).length;
+    if (failed) {
+      setStatus(`The change is in place, but ${failed} updated example${failed === 1 ? " does" : "s do"} not pass yet. See Saved examples.`);
+    } else if (renewed) {
+      setStatus(`The change is in place, and ${renewed} saved example${renewed === 1 ? " was" : "s were"} updated to the new behavior.`);
+    }
+  }
+
+  async function resolveConflict(update: boolean) {
+    const conflict = exampleConflict;
+    if (!conflict) return;
+    setExampleConflict(null);
+    if (update) {
+      conflict.resume();
+    } else {
+      setStatus("The change was not applied, and your saved examples are unchanged.");
     }
   }
 
@@ -1702,7 +1834,9 @@ function App() {
   }
 
   /** Plans, builds, verifies, and reviews one mission, and reports what happened. */
-  async function runMission(goal: string, workspaceDir: string | null, purpose: Purpose, quiet = false): Promise<RunReport> {
+  async function runMission(
+    goal: string, workspaceDir: string | null, purpose: Purpose, quiet = false, agreed?: ExampleConflict[],
+  ): Promise<RunReport> {
     const report = newRunReport();
     const context: RunContext = { mission: goal, workspaceDir, appliedFiles: {}, purpose, report, quiet };
     // Each run from the composer is a new library entry; benchmark runs stay out of the library.
@@ -1724,9 +1858,26 @@ function App() {
       await operation.registered;
       if (operation.stopped) return report;
       // Agents see the project's saved examples so they keep passing; the user's goal itself stays as typed.
-      const savedNote = workspaceDir
-        ? examplesNote(await invoke<SavedExample[]>("load_examples", { workspaceDir }).catch(() => []))
-        : "";
+      let saved: SavedExample[] = workspaceDir ? await invoke<SavedExample[]>("load_examples", { workspaceDir }).catch(() => []) : [];
+      if (workspaceDir && saved.length && !quiet) {
+        if (!agreed) {
+          setStatus(`Checking your request against ${saved.length} saved example${saved.length === 1 ? "" : "s"}…`);
+          const conflicts = await findConflicts(operation, goal, goal, saved);
+          if (operation.stopped) return report;
+          if (conflicts.length) {
+            setExampleConflict({ items: conflicts, resume: () => void runMission(goal, workspaceDir, purpose, false, conflicts) });
+            setCommanderPlanLog("Waiting for your choice about the saved examples.");
+            setStepStage("idle");
+            setStatus("This request would break saved examples. Choose below whether to update them.");
+            report.outcome = "stopped";
+            return report;
+          }
+        } else {
+          await retireExamples(workspaceDir, agreed);
+          saved = saved.filter(({ id }) => !agreed.some((item) => item.id === id));
+        }
+      }
+      const savedNote = examplesNote(saved);
       const brief = savedNote ? `${goal}\n\n${savedNote}` : goal;
       const instructions = [
         "You are the architecture commander. Choose a direct implementation for a simple task or delegate a multi-file or mixed-stack task.",
@@ -1803,6 +1954,9 @@ function App() {
       if (operation.stopped) return report;
       setWorkerTasks(tasks);
       await runAutoDeploy(context, tasks, operation);
+      if (agreed && report.outcome === "done" && context.workspaceDir && !operation.stopped) {
+        await renewExamples(operation, context, context.workspaceDir, agreed, goal);
+      }
     } catch (error) {
       if (!operation.stopped) {
         report.outcome = "failed";
@@ -1904,23 +2058,41 @@ function App() {
     }
   }
 
-  async function handleSendFeedback(taskId: number) {
+  async function handleSendFeedback(taskId: number, agreed?: ExampleConflict[]) {
     if (activeOperation.current || connectingAgent || exampleBusy) return;
     const index = workerTasks.findIndex(({ id }) => id === taskId);
     const task = workerTasks[index];
     const context = lastContext.current;
     if (!task || !task.feedbackInput.trim() || !context) return;
+    const feedback = task.feedbackInput.trim();
+    const workspaceDir = context.workspaceDir;
 
     context.report = newRunReport();
     context.quiet = false;
     const operation = startOperation("coding");
-    setStatus(`Refine · ${AGENT_LABELS[task.agent]} is applying your feedback…`);
+    setExampleConflict(null);
     try {
       await operation.registered;
       if (operation.stopped) return;
+      // A change that contradicts a saved example would otherwise be traded off silently during repair.
+      const saved = workspaceDir ? await invoke<SavedExample[]>("load_examples", { workspaceDir }).catch(() => []) : [];
+      if (!agreed && saved.length) {
+        setStatus(`Checking your change against ${saved.length} saved example${saved.length === 1 ? "" : "s"}…`);
+        const conflicts = await findConflicts(operation, context.mission, feedback, saved);
+        if (operation.stopped) return;
+        if (conflicts.length) {
+          setExampleConflict({ items: conflicts, resume: () => void handleSendFeedback(taskId, conflicts) });
+          setStepStage("done");
+          setStatus("This change would break saved examples. Choose below whether to update them.");
+          return;
+        }
+      }
+      if (agreed && workspaceDir) await retireExamples(workspaceDir, agreed);
+      const remaining = agreed ? saved.filter(({ id }) => !agreed.some((item) => item.id === id)) : saved;
+      setStatus(`Refine · ${AGENT_LABELS[task.agent]} is applying your feedback…`);
       const requestRefinement = (retryNote = "") => requestAgent(
         operation, task.agent, `Apply the feedback. ${FILE_RULE} Return only the changed file blocks.${retryNote}`,
-        [`[Original Mission]\n${context.mission}`, `[Refinement Request]\n${task.feedbackInput.trim()}`, examplesNote(examples)]
+        [`[Original Mission]\n${context.mission}`, `[Refinement Request]\n${feedback}`, examplesNote(remaining)]
           .filter(Boolean).join("\n\n"),
         context.workspaceDir, task.output, task.effort ?? "medium",
       );
@@ -1928,7 +2100,10 @@ function App() {
       if (operation.stopped) return;
       const tasks = updated.map((item) => item.id === taskId ? { ...item, feedbackInput: "" } : item);
       setWorkerTasks(tasks);
-      await runAutoDeploy(context, tasks, operation, task.feedbackInput.trim());
+      await runAutoDeploy(context, tasks, operation, feedback);
+      if (agreed && context.report.outcome === "done" && context.workspaceDir && !operation.stopped) {
+        await renewExamples(operation, context, context.workspaceDir, agreed, `${context.mission}\n\n[Later Change]\n${feedback}`);
+      }
     } catch (error) {
       if (!operation.stopped) showError(error);
     } finally {
@@ -2503,6 +2678,32 @@ function App() {
               </div>
               {composer}
               <main className="workspace-content">
+                {exampleConflict && (
+                  <section className="conflict-card" role="alert" aria-labelledby="conflict-heading">
+                    <h2 id="conflict-heading">
+                      This change would break {exampleConflict.items.length === 1 ? "a saved example" : `${exampleConflict.items.length} saved examples`}
+                    </h2>
+                    <ul>
+                      {exampleConflict.items.map((item) => (
+                        <li key={item.id}>
+                          <span>When {item.steps}</span>
+                          <span className="conflict-change">
+                            Expected {item.oldExpect}{item.expect ? ` → would become ${item.expect}` : ""}
+                          </span>
+                          {item.reason && <span className="conflict-reason">{item.reason}</span>}
+                        </li>
+                      ))}
+                    </ul>
+                    <div className="conflict-actions">
+                      <button type="button" className="btn btn-primary" onClick={() => void resolveConflict(true)}>
+                        Update the examples and apply the change
+                      </button>
+                      <button type="button" className="btn" onClick={() => void resolveConflict(false)}>
+                        Keep the examples, skip the change
+                      </button>
+                    </div>
+                  </section>
+                )}
                 {(deployArtifacts.length > 0 || deployErrorLog || reviewWarnings.length > 0) && (
                   <section className="results-card" aria-labelledby="results-heading">
                     <div className="results-header">
@@ -2599,6 +2800,16 @@ function App() {
                           </li>
                         ))}
                       </ul>
+                    )}
+                    {pendingExample && (
+                      <div className="result-warning" role="alert">
+                        <strong>This example does not match your original request.</strong> {pendingExample.reason}
+                        <span className="example-pending">When {pendingExample.example.steps} → expect {pendingExample.example.expect}</span>
+                        <div className="conflict-actions">
+                          <button type="button" className="btn" onClick={() => void keepPendingExample()}>Save it anyway</button>
+                          <button type="button" className="btn" onClick={() => setPendingExample(null)}>Discard</button>
+                        </div>
+                      </div>
                     )}
                     <form className="example-form" onSubmit={(event) => { event.preventDefault(); void addExample(); }}>
                       <input className="feedback-input" type="text" aria-label="What the user does" placeholder="When I… (order 3 cakes at 4,000 won each)"
