@@ -450,6 +450,61 @@ const MAX_RETRIES = 4;
 /** Repairs by the same agent before another connected agent takes over the failing file. */
 const REPAIRS_BEFORE_HANDOFF = 2;
 
+/**
+ * A user's example of how the page must behave, saved in the project as an acceptance criterion.
+ * Triduo replays its check in a browser after every build, and a build that breaks it is repaired.
+ */
+interface SavedExample {
+  id: string;
+  /** What the user does, in their words. */
+  steps: string;
+  /** What they should then see. */
+  expect: string;
+  /** The check an agent wrote once from steps and expect. Agents cannot change it afterwards. */
+  script: string;
+  createdAt: string;
+  last?: { pass: boolean; expected: string; actual: string; at: string };
+}
+
+interface ExampleOutcome {
+  id: string;
+  pass: boolean;
+  expected: string;
+  actual: string;
+}
+
+const EXAMPLE_RULE = [
+  "Write an automated check for the user's example. It runs inside the project's web page in a headless browser once the page has loaded, with empty storage.",
+  "Return only one ```js block holding the body of an async function. These helpers are available:",
+  "find(target), fill(target, value), click(target), check(target, on = true), press(target, key), wait(ms),",
+  "text(target?) returns an element's visible text or an input's value, or the whole page's text without a target, and num(text) returns the first number in text with commas removed.",
+  "A target is a CSS selector, a field's label or placeholder, or visible text such as a button's label. Prefer the labels and text a user sees over ids, so the check keeps working after a redesign.",
+  "Do only the steps the example describes, then return { pass, expected, actual }, where expected and actual are short strings a person can compare.",
+  "Compare numbers with num() and allow rounding differences below one cent. Do not change the page's code, make network requests, or check things the example does not mention.",
+].join("\n");
+
+/** Tells agents which saved examples the project must keep passing. */
+function examplesNote(examples: SavedExample[]) {
+  if (!examples.length) return "";
+  return "[Saved Examples]\nThe user saved these examples as acceptance criteria. After every build Triduo replays them in a browser, " +
+    "and the build fails while any stops passing. Keep the labels and visible text they rely on.\n" +
+    examples.map(({ steps, expect }) => `- When ${steps} → expect ${expect}`).join("\n");
+}
+
+/** The repair request for examples that stopped passing, with each fixed check script. */
+function examplesFailureLog(failed: SavedExample[]) {
+  return "These saved examples failed in the browser. They are the user's acceptance criteria and their checks are fixed, " +
+    "so change the app until it behaves as each one describes.\n\n" +
+    failed.map(({ steps, expect, script, last }) =>
+      `Example: when ${steps}\nExpected: ${expect}\nThe check expected ${last?.expected || "the described result"} but found ${last?.actual || "something else"}\n` +
+      `Check script:\n${script}`).join("\n\n");
+}
+
+/** The worker that wrote the page, which fixes a failing example. */
+function pageOwner(tasks: WorkerTask[]) {
+  return Math.max(0, tasks.findIndex(({ output }) => /file(?:path)?:[ \t]*\S*\.(?:html?|[cm]?jsx?|tsx?|vue|svelte)\b/i.test(output)));
+}
+
 /** A problem shown in plain words, with the raw log kept for "Technical details". */
 interface Notice {
   summary: string;
@@ -460,6 +515,7 @@ interface Notice {
 function failureSummary(message: string, file: string | null, repairs: number) {
   const where = file ? ` in ${file}` : "";
   const tries = repairs ? ` after ${repairs} automatic fix${repairs === 1 ? "" : "es"}` : "";
+  if (/saved example/i.test(message)) return `The page still did not pass a saved example${tries}. Check the examples below, then select Refine.`;
   if (/blender/i.test(message)) return `The 3D script${where} still had a bug${tries}, so Triduo could not build the model.`;
   if (/invalid generated output|correction/i.test(message)) return `The AI's reply could not be turned into files${tries}.`;
   if (/test/i.test(message)) return `The project's tests still failed${tries}.`;
@@ -828,6 +884,10 @@ function App() {
   /** The library entry the current run saves into; null for benchmark runs and before the first run. */
   const runIdentity = useRef<{ id: string; startedAt: string } | null>(null);
   const wasRunning = useRef(false);
+  const [examples, setExamples] = useState<SavedExample[]>([]);
+  const [exampleSteps, setExampleSteps] = useState("");
+  const [exampleExpect, setExampleExpect] = useState("");
+  const [exampleBusy, setExampleBusy] = useState(false);
   const otherWorkers = ALL_AGENTS.filter((agent) => agent !== commander && enabledWorkers[agent]);
   const participants = commanderSelfWork ? [commander, ...otherWorkers] : otherWorkers;
   const canCrossReview = participants.length >= 2;
@@ -938,6 +998,122 @@ function App() {
       setStepStage(record.stage === "error" || record.stage === "done" ? record.stage : "idle");
       setStatus(record.status || "Ready");
       setCommanderPlanLog(record.plan ?? "");
+    } catch (error) {
+      setStatus(errorMessage(error));
+    }
+  }
+
+  useEffect(() => {
+    if (!outputDir) {
+      setExamples([]);
+      return;
+    }
+    let current = true;
+    invoke<SavedExample[]>("load_examples", { workspaceDir: outputDir })
+      .then((list) => { if (current) setExamples(Array.isArray(list) ? list : []); })
+      .catch(() => { if (current) setExamples([]); });
+    return () => { current = false; };
+  }, [outputDir]);
+
+  /** A run registration for example work outside a build, so its agent call and browser can be stopped. */
+  function exampleOperation(): Operation {
+    const id = crypto.randomUUID();
+    return { id, registered: invoke<void>("begin_run", { runId: id }), stopped: false, startedAt: performance.now(), providers };
+  }
+
+  function endExampleOperation(operation: Operation) {
+    void operation.registered.then(() => invoke("end_run", { runId: operation.id })).catch(() => {});
+  }
+
+  /** Replays the project's saved examples and stores each result with the example. */
+  async function replayExamples(operation: Operation, workspaceDir: string) {
+    const saved = await invoke<SavedExample[]>("load_examples", { workspaceDir });
+    if (!Array.isArray(saved) || saved.length === 0) return [];
+    const outcomes = await invoke<ExampleOutcome[]>("run_example_checks", {
+      runId: operation.id, workspaceDir, checks: saved.map(({ id, script }) => ({ id, script })),
+    });
+    const at = new Date().toISOString();
+    const updated = saved.map((example) => {
+      const outcome = outcomes.find(({ id }) => id === example.id);
+      return outcome ? { ...example, last: { pass: outcome.pass, expected: outcome.expected, actual: outcome.actual, at } } : example;
+    });
+    setExamples(updated);
+    await invoke("save_examples", { workspaceDir, examples: updated }).catch(() => {});
+    return updated;
+  }
+
+  /** Turns the user's example into a check, tries it on the current page, and saves it in the project. */
+  async function addExample() {
+    const steps = exampleSteps.trim();
+    const expect = exampleExpect.trim();
+    if (!steps || !expect || !outputDir || activeOperation.current || exampleBusy) return;
+    const operation = exampleOperation();
+    setExampleBusy(true);
+    setStatus(`Saved example · ${AGENT_LABELS[commander]} is turning your example into a check…`);
+    try {
+      await operation.registered;
+      const reply = await requestAgent(
+        operation, commander, EXAMPLE_RULE, `[Example]\nWhen ${steps}\nExpect ${expect}`, outputDir,
+        workerTasks.length ? JSON.stringify(workerTasks.map(({ output }) => output)) : null, "low",
+      );
+      const script = (reply.match(/```(?:js|javascript)?[^\n]*\n([\s\S]*?)```/i)?.[1] ?? reply).trim();
+      if (!script) throw new Error("The agent did not write a check.");
+      const example: SavedExample = { id: `ex-${Date.now()}`, steps, expect, script, createdAt: new Date().toISOString() };
+      setStatus("Saved example · Trying it on the current page…");
+      const [outcome] = await invoke<ExampleOutcome[]>("run_example_checks", {
+        runId: operation.id, workspaceDir: outputDir, checks: [{ id: example.id, script }],
+      });
+      const saved: SavedExample = outcome
+        ? { ...example, last: { pass: outcome.pass, expected: outcome.expected, actual: outcome.actual, at: new Date().toISOString() } }
+        : example;
+      const list = [...examples, saved];
+      await invoke("save_examples", { workspaceDir: outputDir, examples: list });
+      setExamples(list);
+      setExampleSteps("");
+      setExampleExpect("");
+      if (saved.last?.pass) {
+        setStatus("Saved example · It passes now, and Triduo will replay it after every change.");
+      } else {
+        setStatus(`Saved example · The page does not match yet${saved.last?.actual ? ` (found ${saved.last.actual})` : ""}. Select Refine to fix the page.`);
+        const owner = workerTasks[pageOwner(workerTasks)];
+        if (owner) {
+          setWorkerTasks((tasks) => tasks.map((task) => task.id === owner.id && !task.feedbackInput.trim()
+            ? { ...task, feedbackInput: `Make the saved example pass: when ${steps}, expect ${expect}.` } : task));
+        }
+      }
+    } catch (error) {
+      setStatus(`The example was not saved · ${errorMessage(error)}`);
+    } finally {
+      setExampleBusy(false);
+      endExampleOperation(operation);
+    }
+  }
+
+  async function checkAllExamples() {
+    if (!outputDir || activeOperation.current || exampleBusy) return;
+    const operation = exampleOperation();
+    setExampleBusy(true);
+    setStatus("Saved examples · Replaying them on the page…");
+    try {
+      await operation.registered;
+      const updated = await replayExamples(operation, outputDir);
+      const failed = updated.filter((example) => !example.last?.pass).length;
+      setStatus(failed ? `Saved examples · ${failed} of ${updated.length} no longer pass. Select Refine to fix the page.`
+        : `Saved examples · All ${updated.length} pass.`);
+    } catch (error) {
+      setStatus(`The examples could not be checked · ${errorMessage(error)}`);
+    } finally {
+      setExampleBusy(false);
+      endExampleOperation(operation);
+    }
+  }
+
+  async function deleteExample(id: string) {
+    if (!outputDir || exampleBusy) return;
+    const list = examples.filter((example) => example.id !== id);
+    try {
+      await invoke("save_examples", { workspaceDir: outputDir, examples: list });
+      setExamples(list);
     } catch (error) {
       setStatus(errorMessage(error));
     }
@@ -1318,7 +1494,7 @@ function App() {
       setStepStage("deploying");
       setDeployErrorLog(null);
       setStatus(attempt === 0 ? "Writing files and verifying the workspace…" : `Checking the fix (${attempt}/${MAX_RETRIES})…`);
-      const result = await deploy(operation, context, tasks);
+      let result = await deploy(operation, context, tasks);
       context.appliedFiles = result.applied_files;
 
       if (result.output_dir) context.workspaceDir = report.outputDir = result.output_dir;
@@ -1327,6 +1503,25 @@ function App() {
       if (result.output_dir) setOutputDir(result.output_dir);
       setDeployArtifacts(result.artifacts);
       setAssetMeta(result.asset_meta);
+      // Saved examples are acceptance criteria: a build that breaks one goes to repair like a failing test.
+      if (result.success && result.web_preview && result.output_dir) {
+        try {
+          setStatus("Replaying saved examples in the browser…");
+          const saved = await replayExamples(operation, result.output_dir);
+          if (operation.stopped) return;
+          const failed = saved.filter((example) => !example.last?.pass);
+          if (saved.length) report.buildNotes.push(`Saved examples: ${saved.length - failed.length}/${saved.length} passed`);
+          if (failed.length) {
+            result = {
+              ...result, success: false, message: "A saved example failed", failed_agent: null, failed_file: null,
+              failed_output_index: pageOwner(tasks), error_log: examplesFailureLog(failed),
+            };
+          }
+        } catch (error) {
+          if (operation.stopped) return;
+          warn(context, "The saved examples could not be replayed this time; the build itself passed.", error);
+        }
+      }
       if (result.success) {
         let summary = result.message;
         report.testSuites = result.tests.length;
@@ -1492,7 +1687,7 @@ function App() {
   }
 
   async function handleStartCommand(skipSetupCheck = false) {
-    if (activeOperation.current || connectingAgent || pickingWorkspace) return;
+    if (activeOperation.current || connectingAgent || pickingWorkspace || exampleBusy) return;
     const goal = mission.trim();
     if (!goal) {
       setStatus("Enter a project goal.");
@@ -1528,6 +1723,11 @@ function App() {
     try {
       await operation.registered;
       if (operation.stopped) return report;
+      // Agents see the project's saved examples so they keep passing; the user's goal itself stays as typed.
+      const savedNote = workspaceDir
+        ? examplesNote(await invoke<SavedExample[]>("load_examples", { workspaceDir }).catch(() => []))
+        : "";
+      const brief = savedNote ? `${goal}\n\n${savedNote}` : goal;
       const instructions = [
         "You are the architecture commander. Choose a direct implementation for a simple task or delegate a multi-file or mixed-stack task.",
         commanderSelfWork ? "" : "The commander is excluded from implementation. Always delegate.",
@@ -1557,7 +1757,7 @@ function App() {
         "Choose effort for each worker and review_effort for cross-file and visual review. Use low for routine work and quick drafts, medium for standard implementation, high for genuinely complex work, and xhigh only when the mission calls for unusually deep reasoning. Avoid raising effort across the whole run for a single hard task.",
         "Balance parallel tasks by expected completion time, accounting for the selected models and requested effort. Treat Gemini as the usual fast choice for large output and start Claude with a smaller, clearly bounded task. Give the largest or most complex task to the fastest suitable agent.",
       ].filter(Boolean).join("\n");
-      const plan = await requestAgent(operation, commander, instructions, goal, context.workspaceDir, null, "medium");
+      const plan = await requestAgent(operation, commander, instructions, brief, context.workspaceDir, null, "medium");
       if (operation.stopped) return report;
       setCommanderPlanLog(plan);
 
@@ -1579,7 +1779,7 @@ function App() {
           (task, upstream) => requestAgent(
             operation, task.agent, `Assigned role: ${task.assignedRole}\n${FILE_RULE}\nOutput code blocks only.`,
             [
-              goal,
+              brief,
               delegation?.architecture ? `[Shared Implementation Plan]\n${delegation.architecture}` : "",
               task.prompt !== goal ? `[Assigned Task]\n${task.prompt}` : "",
             ].filter(Boolean).join("\n\n"),
@@ -1705,7 +1905,7 @@ function App() {
   }
 
   async function handleSendFeedback(taskId: number) {
-    if (activeOperation.current || connectingAgent) return;
+    if (activeOperation.current || connectingAgent || exampleBusy) return;
     const index = workerTasks.findIndex(({ id }) => id === taskId);
     const task = workerTasks[index];
     const context = lastContext.current;
@@ -1720,7 +1920,8 @@ function App() {
       if (operation.stopped) return;
       const requestRefinement = (retryNote = "") => requestAgent(
         operation, task.agent, `Apply the feedback. ${FILE_RULE} Return only the changed file blocks.${retryNote}`,
-        `[Original Mission]\n${context.mission}\n\n[Refinement Request]\n${task.feedbackInput.trim()}`,
+        [`[Original Mission]\n${context.mission}`, `[Refinement Request]\n${task.feedbackInput.trim()}`, examplesNote(examples)]
+          .filter(Boolean).join("\n\n"),
         context.workspaceDir, task.output, task.effort ?? "medium",
       );
       const updated = await requestFormattedCorrection(operation, workerTasks, index, requestRefinement);
@@ -2359,6 +2560,55 @@ function App() {
                         )}
                       </div>
                     )}
+                  </section>
+                )}
+
+                {outputDir && !assetMeta && (
+                  <section className="examples-card" aria-labelledby="examples-heading">
+                    <div className="results-header">
+                      <div>
+                        <h2 id="examples-heading">Saved examples</h2>
+                        <p className="result-meta">
+                          Show Triduo what must always work. It replays each example on the page after every change and fixes any change that breaks one.
+                        </p>
+                      </div>
+                      {examples.length > 0 && (
+                        <button type="button" className="btn" disabled={isRunning || exampleBusy} onClick={() => void checkAllExamples()}>
+                          Check all
+                        </button>
+                      )}
+                    </div>
+                    {examples.length > 0 && (
+                      <ul className="example-list">
+                        {examples.map((example) => (
+                          <li key={example.id} className={`example-item${example.last ? (example.last.pass ? " pass" : " fail") : ""}`}>
+                            <span className="example-status" aria-label={example.last ? (example.last.pass ? "Passes" : "Fails") : "Not checked yet"}>
+                              {example.last ? (example.last.pass ? "✓" : "✗") : "–"}
+                            </span>
+                            <div className="example-text">
+                              <span>When {example.steps}</span>
+                              <span className="example-expect">Expect {example.expect}</span>
+                              {example.last && !example.last.pass && (
+                                <span className="example-actual">Found {example.last.actual || "a different result"}</span>
+                              )}
+                            </div>
+                            <button type="button" className="library-delete" aria-label={`Delete the example: when ${example.steps}`}
+                              disabled={isRunning || exampleBusy} onClick={() => void deleteExample(example.id)}>
+                              ×
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    <form className="example-form" onSubmit={(event) => { event.preventDefault(); void addExample(); }}>
+                      <input className="feedback-input" type="text" aria-label="What the user does" placeholder="When I… (order 3 cakes at 4,000 won each)"
+                        value={exampleSteps} onChange={(event) => setExampleSteps(event.target.value)} disabled={exampleBusy} />
+                      <input className="feedback-input" type="text" aria-label="What should happen" placeholder="I should see… (a total of 12,000 won)"
+                        value={exampleExpect} onChange={(event) => setExampleExpect(event.target.value)} disabled={exampleBusy} />
+                      <button type="submit" className="btn btn-primary" disabled={isRunning || exampleBusy || !exampleSteps.trim() || !exampleExpect.trim()}>
+                        {exampleBusy ? "Checking…" : "Save example"}
+                      </button>
+                    </form>
                   </section>
                 )}
 

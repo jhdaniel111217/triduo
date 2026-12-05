@@ -884,8 +884,13 @@ fn parse_output(
         contents.push('\n');
 
         let path = if let Some(path) = path_hint {
-            normalized_relative_path(path)
-                .ok_or_else(|| format!("Invalid workspace-relative output path: {path}"))?
+            let clean = normalized_relative_path(path)
+                .ok_or_else(|| format!("Invalid workspace-relative output path: {path}"))?;
+            // Saved examples are the user's acceptance criteria; generated code must pass them, not rewrite them.
+            if clean.split('/').next().is_some_and(|first| first.eq_ignore_ascii_case(EXAMPLES_DIR)) {
+                return Err(format!("{path} is reserved for the project's saved examples. Change the app instead."));
+            }
+            clean
         } else if require_paths {
             return Err("Every corrected block must start with a file header, for example // file: src/main.ts.".into());
         } else {
@@ -3300,6 +3305,66 @@ fn delete_run_record(app: tauri::AppHandle, id: String) -> Result<(), String> {
     }
 }
 
+/// Where a project keeps its saved examples, inside the project so they travel with it.
+const EXAMPLES_DIR: &str = ".triduo";
+const EXAMPLES_FILE: &str = "examples.json";
+
+fn examples_path(workspace_dir: &str) -> Result<PathBuf, String> {
+    let base = workspace_root(Some(workspace_dir))?.ok_or("Invalid workspace directory.")?;
+    Ok(base.join(EXAMPLES_DIR).join(EXAMPLES_FILE))
+}
+
+/// The project's saved examples, or an empty list when it has none.
+#[tauri::command]
+fn load_examples(workspace_dir: String) -> Result<Value, String> {
+    let path = examples_path(&workspace_dir)?;
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|err| format!("The saved examples file is damaged: {err}")),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Value::Array(Vec::new())),
+        Err(err) => Err(format!("Cannot read the saved examples: {err}")),
+    }
+}
+
+#[tauri::command]
+fn save_examples(workspace_dir: String, examples: Value) -> Result<(), String> {
+    if !examples.is_array() {
+        return Err("Saved examples must be a list.".into());
+    }
+    let path = examples_path(&workspace_dir)?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|err| format!("Cannot create the examples folder: {err}"))?;
+    }
+    let json = serde_json::to_vec_pretty(&examples).map_err(|err| err.to_string())?;
+    fs::write(&path, json).map_err(|err| format!("Cannot save the examples: {err}"))
+}
+
+#[derive(Deserialize)]
+struct ExampleScript {
+    id: String,
+    script: String,
+}
+
+/// Runs saved examples against the project's web page and reports which still pass.
+#[tauri::command]
+async fn run_example_checks(
+    app: tauri::AppHandle,
+    run_id: String,
+    workspace_dir: String,
+    checks: Vec<ExampleScript>,
+) -> Result<Vec<web_preview::ExampleOutcome>, String> {
+    let cancellation = app.state::<ActiveRuns>().cancellation(&run_id)?;
+    tokio::task::spawn_blocking(move || {
+        let base = workspace_root(Some(&workspace_dir))?.ok_or("Invalid workspace directory.")?;
+        let checks: Vec<_> = checks
+            .into_iter()
+            .map(|check| web_preview::ExampleCheck { id: check.id, script: check.script })
+            .collect();
+        web_preview::run_checks(&base, &checks, &cancellation)
+    })
+    .await
+    .map_err(|err| format!("The example check task failed: {err}"))?
+}
+
 /// Saves one benchmark report as JSON and returns its path.
 #[tauri::command]
 fn save_benchmark_report(app: tauri::AppHandle, report: Value) -> Result<String, String> {
@@ -3895,6 +3960,9 @@ pub fn run() {
         .manage(DeploymentLock::default())
         .manage(ActiveRuns::default())
         .invoke_handler(tauri::generate_handler![
+            load_examples,
+            save_examples,
+            run_example_checks,
             save_run_record,
             list_run_records,
             load_run_record,
@@ -4278,6 +4346,33 @@ mod tests {
         assert!(capture.image.starts_with(b"\x89PNG"));
         assert!(capture.console.iter().any(|line| line.contains("preview-check-error")), "{:?}", capture.console);
         fs::copy(&capture.screenshot, env::temp_dir().join("triduo-web-capture-check.png")).unwrap();
+    }
+
+    // Opens a real headless browser; run with `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn saved_examples_drive_the_page() {
+        let dir = workspace();
+        fs::write(
+            dir.0.join("index.html"),
+            "<!doctype html><body><label>Quantity <input id=q type=number></label><label>Price <input id=p></label>\
+             <button onclick=\"setTimeout(()=>{document.getElementById('t').textContent='Total: '+(q.value*p.value).toLocaleString('en-US')+' won'},300)\">Calculate</button>\
+             <p id=t>Total: 0</p></body>",
+        )
+        .unwrap();
+        let script = |expected: u32| web_preview::ExampleCheck {
+            id: expected.to_string(),
+            script: format!(
+                "await fill('Quantity', 3); await fill('Price', 4000); await click('Calculate'); await wait(500);\n\
+                 const total = num(await text('#t')); return {{ pass: total === {expected}, expected: '{expected}', actual: String(total) }};"
+            ),
+        };
+        let broken = web_preview::ExampleCheck { id: "missing".into(), script: "await click('Checkout');".into() };
+        let outcomes = web_preview::run_checks(&dir.0, &[script(12000), script(11000), broken], &RunCancellation::default()).unwrap();
+        assert!(outcomes[0].pass, "{}", outcomes[0].actual);
+        assert!(!outcomes[1].pass);
+        assert_eq!(outcomes[1].actual, "12000");
+        assert!(!outcomes[2].pass && outcomes[2].actual.contains("Checkout"), "{}", outcomes[2].actual);
     }
 
     /// Builds one fixture script with the real Blender build script.

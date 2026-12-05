@@ -27,6 +27,10 @@ const BUILD_TIMEOUT: Duration = Duration::from_secs(600);
 const BROWSER_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_SCREENSHOT_SIZE: u64 = 5 * 1024 * 1024;
 const MAX_CONSOLE_LINES: usize = 40;
+/// Virtual time a saved example gets to type, click, and wait for the page.
+const CHECK_TIME_BUDGET_MS: u32 = 20_000;
+const CHECK_SCRIPT_PATH: &str = "/__triduo_check.js";
+const CHECK_RESULT_MARKER: &str = "id=\"__triduo_check_result\">";
 const BUILD_OUTPUT_DIRS: [&str; 3] = ["dist", "build", "out"];
 const SKIPPED_DIRS: [&str; 8] = [
     "node_modules", "target", "dist", "build", "out", "__pycache__", "venv", "public",
@@ -177,7 +181,179 @@ pub fn capture(base: &Path, cancellation: &RunCancellation) -> Result<Capture, S
     Ok(capture)
 }
 
-/// A minimal static file server for one capture, bound to loopback only.
+/// One saved example: a script that drives the page and says whether it behaved as expected.
+pub struct ExampleCheck {
+    pub id: String,
+    pub script: String,
+}
+
+/// What one saved example found. `actual` explains a failure in the page's own words.
+#[derive(serde::Serialize)]
+pub struct ExampleOutcome {
+    pub id: String,
+    pub pass: bool,
+    pub expected: String,
+    pub actual: String,
+}
+
+/// Helpers every example script can call, and the code that runs it once the page has loaded.
+const CHECK_HARNESS: &str = r#"(() => {
+  const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+  const shown = (el) => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+  const label = (el) => (el.innerText ?? el.textContent ?? el.value ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+  function lookup(target) {
+    if (target instanceof Element) return target;
+    try { const el = document.querySelector(target); if (el) return el; } catch {}
+    const wanted = String(target).replace(/\s+/g, " ").trim().toLowerCase();
+    for (const tag of document.querySelectorAll("label")) {
+      if (label(tag).includes(wanted)) {
+        const control = tag.control || tag.querySelector("input, select, textarea");
+        if (control) return control;
+      }
+    }
+    for (const el of document.querySelectorAll("input, textarea, select")) {
+      const names = [el.placeholder, el.getAttribute("aria-label"), el.name, el.id, el.title].filter(Boolean);
+      if (names.some((name) => name.toLowerCase().includes(wanted))) return el;
+    }
+    const all = [...document.body.querySelectorAll("*")].filter((el) => shown(el) && !["SCRIPT", "STYLE"].includes(el.tagName));
+    const clickable = (el) => el.matches("button, a, [role=button], input[type=submit], input[type=button], summary, [onclick]");
+    const exact = all.filter((el) => label(el) === wanted);
+    const partial = all.filter((el) => label(el).includes(wanted));
+    for (const group of [exact.filter(clickable), exact, partial.filter(clickable), partial]) {
+      if (group.length) return group.sort((a, b) => label(a).length - label(b).length || b.querySelectorAll("*").length - a.querySelectorAll("*").length)
+        .find((el) => !group.some((other) => other !== el && el.contains(other) && label(other) === label(el))) ?? group[0];
+    }
+    return null;
+  }
+  async function find(target, ms = 3000) {
+    for (let waited = 0; ; waited += 100) {
+      const el = lookup(target);
+      if (el) return el;
+      if (waited >= ms) throw new Error(`Could not find "${target}" on the page.`);
+      await wait(100);
+    }
+  }
+  function setValue(el, value) {
+    const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype
+      : el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, "value").set.call(el, value);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  async function fill(target, value) {
+    const el = await find(target);
+    el.focus?.();
+    if (el instanceof HTMLSelectElement) {
+      const option = [...el.options].find((item) => item.value === String(value) || label(item) === String(value).trim().toLowerCase());
+      setValue(el, option ? option.value : String(value));
+    } else {
+      setValue(el, String(value));
+    }
+    el.blur?.();
+    await wait(80);
+  }
+  async function click(target) {
+    const el = await find(target);
+    el.scrollIntoView?.({ block: "center" });
+    el.click();
+    await wait(150);
+  }
+  async function check(target, on = true) {
+    const el = await find(target);
+    if (el.checked !== on) el.click();
+    await wait(80);
+  }
+  async function press(target, key) {
+    const el = await find(target);
+    for (const type of ["keydown", "keypress", "keyup"]) el.dispatchEvent(new KeyboardEvent(type, { key, bubbles: true }));
+    if (key === "Enter") el.form?.requestSubmit?.();
+    await wait(150);
+  }
+  async function text(target) {
+    if (target === undefined) return document.body.innerText;
+    const el = await find(target);
+    return el.value !== undefined && el.matches("input, textarea, select") ? String(el.value) : (el.innerText ?? el.textContent ?? "");
+  }
+  const num = (value) => {
+    const match = String(value).replace(/,/g, "").match(/-?\d+(?:\.\d+)?/);
+    return match ? Number(match[0]) : NaN;
+  };
+  const report = (result) => {
+    const box = document.createElement("pre");
+    box.id = "__triduo_check_result";
+    box.textContent = encodeURIComponent(JSON.stringify(result));
+    document.documentElement.appendChild(box);
+  };
+  const begin = async () => {
+    await wait(400);
+    let result;
+    try {
+      result = await (async () => {
+/*SCRIPT*/
+      })();
+    } catch (error) {
+      result = { pass: false, actual: `The check stopped: ${error && error.message ? error.message : error}` };
+    }
+    if (typeof result === "boolean") result = { pass: result };
+    if (!result || typeof result !== "object") result = { pass: false, actual: "The check did not return a result." };
+    report({ pass: result.pass === true, expected: String(result.expected ?? ""), actual: String(result.actual ?? "") });
+  };
+  if (document.readyState === "complete") begin(); else window.addEventListener("load", begin);
+})();
+"#;
+
+/// Builds the page once, then runs each saved example in a fresh headless browser profile, so
+/// one example's saved data cannot help or hurt the next.
+pub fn run_checks(base: &Path, checks: &[ExampleCheck], cancellation: &RunCancellation) -> Result<Vec<ExampleOutcome>, String> {
+    let entry = web_entry(base).ok_or("Saved examples need a web page (an index.html) in the project.")?;
+    let browser = find_browser().ok_or("Install Microsoft Edge or Google Chrome to check saved examples.")?;
+    let root = served_root(&entry, cancellation)?;
+    let mut outcomes = Vec::new();
+    for check in checks {
+        cancellation.check()?;
+        let script = CHECK_HARNESS.replace("/*SCRIPT*/", &check.script);
+        let server = PreviewServer::start_with_check(root.clone(), Some(Arc::from(script)))
+            .map_err(|err| format!("Cannot start the preview server: {err}"))?;
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let profile = env::temp_dir().join(format!("triduo-example-{}-{nonce}", std::process::id()));
+        let mut cmd = Command::new(&browser);
+        cmd.args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-extensions",
+            "--dump-dom",
+        ])
+        .arg(format!("--virtual-time-budget={CHECK_TIME_BUDGET_MS}"))
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .arg(format!("--window-size={},{}", VIEWPORT.0, VIEWPORT.1))
+        .arg(format!("http://127.0.0.1:{}/", server.port));
+        let output = run_child_command_timed(&mut cmd, None, cancellation, Some(BROWSER_TIMEOUT));
+        drop(server);
+        let _ = fs::remove_dir_all(&profile);
+        let output = output.map_err(|err| format!("The browser could not run a saved example: {err}"))?;
+        outcomes.push(read_outcome(&check.id, &String::from_utf8_lossy(&output.stdout)));
+    }
+    Ok(outcomes)
+}
+
+/// Reads the result the harness wrote into the page from the browser's DOM dump.
+fn read_outcome(id: &str, dom: &str) -> ExampleOutcome {
+    let failed = |actual: &str| ExampleOutcome { id: id.into(), pass: false, expected: String::new(), actual: actual.into() };
+    let Some(start) = dom.rfind(CHECK_RESULT_MARKER).map(|index| index + CHECK_RESULT_MARKER.len()) else {
+        return failed("The page did not finish loading, or the check did not run in time.");
+    };
+    let encoded = &dom[start..dom[start..].find('<').map_or(dom.len(), |end| start + end)];
+    let Some(result) = percent_decode(encoded.trim()).and_then(|json| serde_json::from_str::<Value>(&json).ok()) else {
+        return failed("The check returned a result Triduo could not read.");
+    };
+    let field = |name: &str| result[name].as_str().unwrap_or_default().chars().take(400).collect::<String>();
+    ExampleOutcome { id: id.into(), pass: result["pass"] == true, expected: field("expected"), actual: field("actual") }
+}
+
+/// A minimal static file server for one capture, bound to loopback only. With a check script, it
+/// adds that script to every HTML page it serves.
 struct PreviewServer {
     port: u16,
     stop: Arc<AtomicBool>,
@@ -186,6 +362,10 @@ struct PreviewServer {
 
 impl PreviewServer {
     fn start(root: PathBuf) -> io::Result<Self> {
+        Self::start_with_check(root, None)
+    }
+
+    fn start_with_check(root: PathBuf, check: Option<Arc<str>>) -> io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
@@ -196,8 +376,9 @@ impl PreviewServer {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let root = root.clone();
+                        let check = check.clone();
                         thread::spawn(move || {
-                            let _ = serve(stream, &root);
+                            let _ = serve(stream, &root, check.as_deref());
                         });
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -274,7 +455,18 @@ fn resolve(root: &Path, request_path: &str) -> Option<PathBuf> {
         })
 }
 
-fn serve(mut stream: TcpStream, root: &Path) -> io::Result<()> {
+/// Adds the check script tag just before </body>, or at the end when the page has none.
+fn with_check_tag(html: Vec<u8>) -> Vec<u8> {
+    let tag = format!("<script src=\"{CHECK_SCRIPT_PATH}\"></script>");
+    let mut page = String::from_utf8_lossy(&html).into_owned();
+    match page.to_ascii_lowercase().rfind("</body>") {
+        Some(index) => page.insert_str(index, &tag),
+        None => page.push_str(&tag),
+    }
+    page.into_bytes()
+}
+
+fn serve(mut stream: TcpStream, root: &Path, check: Option<&str>) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -291,9 +483,11 @@ fn serve(mut stream: TcpStream, root: &Path) -> io::Result<()> {
     let target = parts.next().unwrap_or("/");
     let path = target.split(['?', '#']).next().unwrap_or("/");
     let file = matches!(method, "GET" | "HEAD").then(|| resolve(root, path)).flatten();
-    let (status, kind, body) = match file.and_then(|file| fs::read(&file).ok().map(|body| (file, body))) {
-        Some((file, body)) => ("200 OK", content_type(&file), body),
-        None => ("404 Not Found", "text/plain; charset=utf-8", b"Not found".to_vec()),
+    let (status, kind, body) = match (check, file.and_then(|file| fs::read(&file).ok().map(|body| (file, body)))) {
+        (Some(script), _) if path == CHECK_SCRIPT_PATH => ("200 OK", "text/javascript; charset=utf-8", script.as_bytes().to_vec()),
+        (Some(_), Some((file, body))) if content_type(&file).starts_with("text/html") => ("200 OK", content_type(&file), with_check_tag(body)),
+        (_, Some((file, body))) => ("200 OK", content_type(&file), body),
+        (_, None) => ("404 Not Found", "text/plain; charset=utf-8", b"Not found".to_vec()),
     };
     write!(
         stream,
@@ -309,6 +503,17 @@ fn serve(mut stream: TcpStream, root: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_example_results_from_the_page() {
+        let dom = "<html><body><p>Total</p><pre id=\"__triduo_check_result\">%7B%22pass%22%3Afalse%2C%22expected%22%3A%2212000%22%2C%22actual%22%3A%2211000%22%7D</pre></body></html>";
+        let outcome = read_outcome("a", dom);
+        assert!(!outcome.pass);
+        assert_eq!((outcome.expected.as_str(), outcome.actual.as_str()), ("12000", "11000"));
+        assert!(!read_outcome("b", "<html></html>").pass);
+        let tagged = String::from_utf8(with_check_tag(b"<html><BODY>x</BODY></html>".to_vec())).unwrap();
+        assert_eq!(tagged, "<html><BODY>x<script src=\"/__triduo_check.js\"></script></BODY></html>");
+    }
 
     #[test]
     fn resolves_files_directories_and_client_routes() {
