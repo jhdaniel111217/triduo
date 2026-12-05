@@ -876,9 +876,6 @@ function App() {
   const [providers, setProviders] = useState(loadProviderSettings);
   const [modelProvider, setModelProvider] = useState<AgentType>("gemini");
   const [modelsOpen, setModelsOpen] = useState(false);
-  const [fastMenuOpen, setFastMenuOpen] = useState(false);
-  const fastMenu = useRef<HTMLDivElement>(null);
-  const fastButton = useRef<HTMLButtonElement>(null);
   const [modelReload, setModelReload] = useState(0);
   const [modelCatalogs, setModelCatalogs] = useState<Partial<Record<AgentType, { model: string; catalog: ModelCatalog }>>>({});
   const [modelLoadErrors, setModelLoadErrors] = useState<Partial<Record<AgentType, string>>>({});
@@ -1443,8 +1440,6 @@ function App() {
   const canLoadGeminiModels = cliReady.gemini && geminiStartup !== "checking";
   const canLoadModels = modelProvider !== "gemini" || canLoadGeminiModels;
   const modelLoadError = modelLoadErrors[modelProvider];
-  const activeFastProviders = ALL_AGENTS.filter((agent) => agent === commander || enabledWorkers[agent]);
-  const hasFastEnabled = activeFastProviders.some((agent) => providers[agent].fast);
   const geminiModel = providers.gemini.model;
   const chatgptModel = providers.chatgpt.model;
   const claudeModel = providers.claude.model;
@@ -1458,11 +1453,10 @@ function App() {
     : modelChoices.length === 0 ? "This account returned no selectable models." : "";
 
   useEffect(() => {
-    if (!modelsOpen && !fastMenuOpen) return;
+    if (!modelsOpen) return;
     let mounted = true;
     const knownModels = { gemini: geminiModel, chatgpt: chatgptModel, claude: claudeModel };
-    const agents = modelsOpen ? [modelProvider] : ALL_AGENTS.filter((agent) => agent === commander || enabledWorkers[agent]);
-    for (const agent of agents) {
+    for (const agent of [modelProvider]) {
       if (agent === "gemini" && !canLoadGeminiModels) continue;
       const model = knownModels[agent];
       setModelLoadErrors((previous) => ({ ...previous, [agent]: undefined }));
@@ -1473,28 +1467,9 @@ function App() {
       });
     }
     return () => { mounted = false; };
-  }, [modelsOpen, fastMenuOpen, modelProvider, geminiModel, chatgptModel, claudeModel, canLoadGeminiModels, modelReload, commander, enabledWorkers]);
-
-  useEffect(() => {
-    if (!fastMenuOpen) return;
-    function dismissOutside(event: PointerEvent) {
-      if (event.target instanceof Node && !fastMenu.current?.contains(event.target)) setFastMenuOpen(false);
-    }
-    function dismissOnEscape(event: KeyboardEvent) {
-      if (event.key !== "Escape") return;
-      setFastMenuOpen(false);
-      fastButton.current?.focus();
-    }
-    document.addEventListener("pointerdown", dismissOutside);
-    document.addEventListener("keydown", dismissOnEscape);
-    return () => {
-      document.removeEventListener("pointerdown", dismissOutside);
-      document.removeEventListener("keydown", dismissOnEscape);
-    };
-  }, [fastMenuOpen]);
+  }, [modelsOpen, modelProvider, geminiModel, chatgptModel, claudeModel, canLoadGeminiModels, modelReload]);
 
   function openModelSettings() {
-    setFastMenuOpen(false);
     setModelProvider(commander);
     setModelsOpen(true);
     modelDialog.current?.showModal();
@@ -1538,7 +1513,6 @@ function App() {
       speed,
     };
     activeOperation.current = operation;
-    setFastMenuOpen(false);
     setTotalSeconds(null);
     setIsRunning(true);
     setStepStage(stage);
@@ -2104,7 +2078,6 @@ function App() {
   }
 
   function openBenchmark() {
-    setFastMenuOpen(false);
     void loadBenchmarkHistory();
     benchmarkDialog.current?.showModal();
   }
@@ -2351,38 +2324,6 @@ function App() {
             Total time <strong>{formatDuration(totalSeconds)}</strong>
           </span>
         )}
-        <div className="fast-menu-anchor" ref={fastMenu}>
-          <button type="button" className="btn fast-bolt" ref={fastButton} disabled={isRunning}
-            aria-label="Fast mode options" aria-expanded={fastMenuOpen} aria-controls={fastMenuOpen ? "fast-mode-menu" : undefined}
-            data-active={hasFastEnabled} title="Fast mode" onClick={() => setFastMenuOpen((open) => !open)}>
-            <LightningIcon />
-          </button>
-          {fastMenuOpen && (
-            <div id="fast-mode-menu" className="fast-menu" role="group" aria-label="Fast mode by provider">
-              <p className="fast-menu-title">Fast mode</p>
-              {activeFastProviders.map((agent) => {
-                const config = providers[agent];
-                const choices = modelCatalogs[agent];
-                const catalog = choices?.model === config.model ? choices.catalog : undefined;
-                const available = catalog?.fast_available === true;
-                const error = modelLoadErrors[agent];
-                const unavailable = agent === "gemini" && !canLoadGeminiModels
-                  ? geminiStartup === "checking" ? "Checking connection…" : "Connect Gemini"
-                  : error ? "Could not check availability" : catalog ? "Unavailable for this model" : "Checking availability…";
-                return (
-                  <button type="button" className="btn fast-menu-option" key={agent}
-                    aria-label={`${PROVIDER_NAMES[agent]} Fast mode`} aria-pressed={config.fast}
-                    title={error || (!available ? unavailable : "May use more of your plan allowance.")}
-                    disabled={!available && !config.fast}
-                    onClick={() => updateProviderSettings(agent, { fast: !config.fast })}>
-                    <span>{PROVIDER_NAMES[agent]}{!available && !config.fast && <small>{unavailable}</small>}</span>
-                    <LightningIcon />
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
         {!isRunning ? (
           <button className="btn btn-primary mission-submit" onClick={() => void handleStartCommand()} disabled={connectingAgent !== null || pickingWorkspace}>
             Run
@@ -2582,13 +2523,13 @@ function App() {
           </div>
           <div className="model-setting model-setting-speed">
             <div>
-              <label htmlFor="model-setting-fast">Fast mode</label>
+              <label htmlFor="model-setting-fast">Faster responses</label>
               <p className="model-setting-note" id="model-fast-note">
-                {catalogForModel?.fast_available ? providerSettings.fast ? "May use more of your plan allowance." : "Off uses provider defaults."
+                {catalogForModel?.fast_available ? providerSettings.fast ? "The provider answers faster; this may use more of your plan allowance." : "Off uses the provider's normal speed."
                   : catalogForModel ? "Unavailable for this model." : "Availability depends on the model."}
               </p>
             </div>
-            <button id="model-setting-fast" type="button" className="btn fast-bolt" aria-label="Fast mode"
+            <button id="model-setting-fast" type="button" className="btn fast-bolt" aria-label="Faster responses"
               aria-pressed={providerSettings.fast} aria-describedby="model-fast-note"
               disabled={!catalogForModel?.fast_available && !providerSettings.fast}
               onClick={() => updateProviderSettings(modelProvider, { fast: !providerSettings.fast })}>

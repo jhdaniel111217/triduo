@@ -368,42 +368,6 @@ body {
   color: #fcd34d;
 }
 
-.fast-menu-anchor { position: relative; flex-shrink: 0; }
-
-.fast-menu {
-  position: absolute;
-  z-index: 5;
-  top: calc(100% + 8px);
-  right: 0;
-  width: 212px;
-  padding: 8px;
-  border: 1px solid var(--border-strong);
-  border-radius: 10px;
-  background: var(--bg-elevated);
-  box-shadow: 0 12px 30px #0008;
-}
-
-.fast-menu-title {
-  padding: 5px 7px 8px;
-  color: var(--text-secondary);
-  font-size: 11px;
-}
-
-.fast-menu-option {
-  width: 100%;
-  min-height: 32px;
-  height: auto;
-  justify-content: space-between;
-  padding: 5px 7px;
-  text-align: left;
-  background: transparent;
-  border-color: transparent;
-}
-
-.fast-menu-option small { display: block; margin-top: 2px; font-size: 10px; }
-.fast-menu-option svg { flex-shrink: 0; }
-.fast-menu-option[aria-pressed="true"] { color: #fcd34d; }
-
 .model-settings :focus-visible {
   outline: 2px solid var(--accent-blue);
   outline-offset: 2px;
