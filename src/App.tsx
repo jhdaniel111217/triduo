@@ -176,6 +176,8 @@ interface BenchmarkReport {
     workers: AgentType[];
     commanderSelfWork: boolean;
     crossReview: boolean;
+    /** Missing in reports from before the Fast/Quality switch, which all ran as Quality. */
+    speed?: RunSpeed;
     providers: AllProviderSettings;
   };
   results: BenchmarkResult[];
@@ -886,8 +888,7 @@ function App() {
   const [claudeSignInStarted, setClaudeSignInStarted] = useState(false);
   const [stepStage, setStepStage] = useState<Stage>("idle");
   const [commander, setCommander] = useState<AgentType>("gemini");
-  const [commanderSelfWork, setCommanderSelfWork] = useState(true);
-  const [crossReview, setCrossReview] = useState(true);
+
   const [enabledWorkers, setEnabledWorkers] = useState<Record<AgentType, boolean>>({
     gemini: false, chatgpt: true, claude: false,
   });
@@ -945,8 +946,10 @@ function App() {
   /** Saved examples a requested change would break, and how to continue once the user agrees. */
   const [exampleConflict, setExampleConflict] = useState<{ items: ExampleConflict[]; resume: () => void } | null>(null);
   const otherWorkers = ALL_AGENTS.filter((agent) => agent !== commander && enabledWorkers[agent]);
-  const participants = commanderSelfWork ? [commander, ...otherWorkers] : otherWorkers;
-  const canCrossReview = participants.length >= 2;
+  // The commander always works too: it can take a share of the work or do a small task itself.
+  const participants = [commander, ...otherWorkers];
+  // Quality runs have a second agent read each worker's code; Fast runs skip that pass.
+  const crossReview = speed === "quality" && participants.length >= 2;
   const hasStarted = isRunning || totalSeconds !== null;
   const isHome = !hasStarted && currentRunId === null;
   const teamSummary = [commander, ...otherWorkers.filter((agent) => agent !== commander)]
@@ -1997,7 +2000,7 @@ function App() {
       const brief = savedNote ? `${goal}\n\n${savedNote}` : goal;
       const instructions = [
         "You are the architecture commander. Choose a direct implementation for a simple task or delegate a multi-file or mixed-stack task.",
-        commanderSelfWork ? "" : "The commander is excluded from implementation. Always delegate.",
+
         `Allowed implementation agents and run settings: ${participants.map((agent) => {
           const { model, effort, fast } = operation.providers[agent];
           return `${agent} (${model || "provider default"}, ${effort === "auto" ? "choose effort" : `fixed ${effort} effort`}${fast ? ", Fast requested" : ""})`;
@@ -2035,7 +2038,7 @@ function App() {
       const delegation = parseDelegation(plan, participants, goal);
       context.reviewEffort = delegation?.reviewEffort;
       let tasks: WorkerTask[];
-      if (!delegation && commanderSelfWork) {
+      if (!delegation) {
         // The commander wrote the code in its planning reply, so that time is implementation, not planning.
         if (report.current) report.current.name = "execute";
         tasks = [{ id: 0, agent: commander, assignedRole: "Direct implementation", prompt: goal, output: plan, feedbackInput: "", dependsOn: [] }];
@@ -2066,7 +2069,7 @@ function App() {
           },
         );
         if (operation.stopped) return report;
-        if (crossReview && canCrossReview && !blenderOnly(tasks)) {
+        if (operation.speed === "quality" && participants.length >= 2 && !blenderOnly(tasks)) {
           enterPhase(report, "review");
           tasks = await reviewTasks(context, tasks, plan, operation);
         }
@@ -2132,7 +2135,7 @@ function App() {
       id: `bench-${startedAt.toISOString().replace(/[:.]/g, "-")}`,
       startedAt: startedAt.toISOString(),
       finished: false,
-      settings: { commander, workers: participants, commanderSelfWork, crossReview: crossReview && canCrossReview, providers },
+      settings: { commander, workers: participants, commanderSelfWork: true, crossReview, speed, providers },
       results: [],
     };
     benchmarkStopped.current = false;
@@ -2301,24 +2304,6 @@ function App() {
                     </button>
                   ))}
                 </div>
-                <label className="checkbox-label">
-                  <input
-                    type="checkbox"
-                    checked={commanderSelfWork}
-                    onChange={(e) => setCommanderSelfWork(e.target.checked)}
-                    disabled={isRunning}
-                  />
-                  Include Commander
-                </label>
-                <label className="checkbox-label">
-                  <input
-                    type="checkbox"
-                    checked={canCrossReview && crossReview}
-                    onChange={(event) => setCrossReview(event.target.checked)}
-                    disabled={isRunning || !canCrossReview}
-                  />
-                  Cross-Review
-                </label>
 
                 <span style={{ color: "rgba(255,255,255,0.08)" }}>|</span>
 
@@ -2344,8 +2329,8 @@ function App() {
           {(["fast", "quality"] as const).map((choice) => (
             <button key={choice} type="button" aria-pressed={speed === choice} disabled={isRunning}
               title={choice === "fast"
-                ? "Fast: one review round and lighter effort, for a quicker result"
-                : "Quality: up to three review rounds and the effort each task needs"}
+                ? "Fast: no code cross-review, one review round, and lighter effort, for a quicker result"
+                : "Quality: a second agent reads the code, up to three review rounds and the effort each task needs"}
               onClick={() => setSpeed(choice)}>
               {choice === "fast" ? "Fast" : "Quality"}
             </button>
