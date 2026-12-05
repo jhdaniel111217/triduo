@@ -1365,3 +1365,55 @@ body {
   margin-top: 4px;
   color: var(--text-secondary);
 }
+
+/* Examples given with a new request, on the home screen. */
+.draft-toggle {
+  justify-self: start;
+  padding: 4px 2px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.draft-toggle span {
+  color: var(--text-muted);
+}
+
+.draft-toggle:hover {
+  color: var(--text-primary);
+}
+
+.draft-panel {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  background: var(--bg-surface);
+}
+
+.draft-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.draft-header .btn {
+  flex-shrink: 0;
+}
+
+.draft-suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.draft-suggestions .example-chip {
+  text-align: left;
+}

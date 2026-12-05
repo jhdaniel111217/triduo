@@ -117,6 +117,8 @@ interface RunContext {
   report: RunReport;
   /** Benchmark runs leave the finished project closed instead of opening it. */
   quiet?: boolean;
+  /** Examples the user gave with the request; they become saved checks once the first build has a page. */
+  draftExamples?: DraftExample[];
 }
 
 function newRunReport(): RunReport {
@@ -502,7 +504,17 @@ const EXAMPLE_RULE = [
 ].join("\n");
 
 /** Tells agents which saved examples the project must keep passing. */
-function examplesNote(examples: SavedExample[]) {
+/** An example written before the project exists, so it has no check script yet. */
+type DraftExample = Pick<SavedExample, "steps" | "expect">;
+
+const SUGGEST_RULE = [
+  "Suggest 3 or 4 examples that the finished app must pass, the way a person would check it by hand: what they do on the page and what they should then see.",
+  "Use exact values, labels, and button text from the request. Cover the main behavior first, then a rule or edge case the request names, such as a discount threshold or an empty input.",
+  "Each example must be checkable on the page itself. Reply with [] when the request is not a web page or web app.",
+  'Reply with only a JSON array: [{"steps":"I enter … and click …","expect":"what the page shows"}]. Start steps with "I".',
+].join("\n");
+
+function examplesNote(examples: DraftExample[]) {
   if (!examples.length) return "";
   return "[Saved Examples]\nThe user saved these examples as acceptance criteria. After every build Triduo replays them in a browser, " +
     "and the build fails while any stops passing. Keep the labels and visible text they rely on.\n" +
@@ -907,6 +919,13 @@ function App() {
   const [exampleSteps, setExampleSteps] = useState("");
   const [exampleExpect, setExampleExpect] = useState("");
   const [exampleBusy, setExampleBusy] = useState(false);
+  /** Examples typed or picked on the home screen, sent with the next run. */
+  const [draftExamples, setDraftExamples] = useState<DraftExample[]>([]);
+  const [draftOpen, setDraftOpen] = useState(false);
+  const [draftSteps, setDraftSteps] = useState("");
+  const [draftExpect, setDraftExpect] = useState("");
+  const [suggestions, setSuggestions] = useState<DraftExample[]>([]);
+  const [suggesting, setSuggesting] = useState(false);
   /** A new example that contradicts the original request, waiting for the user to keep or discard it. */
   const [pendingExample, setPendingExample] = useState<{ example: SavedExample; reason: string } | null>(null);
   /** Saved examples a requested change would break, and how to continue once the user agrees. */
@@ -1070,11 +1089,13 @@ function App() {
    * Turns an example into a check, tries it on the current page, and adds it to the project's examples.
    * Returns the saved example, or the agent's reason when the example contradicts the original request.
    */
-  async function createExample(operation: Operation, workspaceDir: string, steps: string, expect: string, missionText: string) {
+  async function createExample(
+    operation: Operation, workspaceDir: string, steps: string, expect: string, missionText: string, files: WorkerTask[] = workerTasks,
+  ) {
     const reply = await requestAgent(
       operation, commander, EXAMPLE_RULE,
       [`[Original Mission]\n${missionText || "Not recorded."}`, `[Example]\nWhen ${steps}\nExpect ${expect}`].join("\n\n"), workspaceDir,
-      workerTasks.length ? JSON.stringify(workerTasks.map(({ output }) => output)) : null, "low",
+      files.length ? JSON.stringify(files.map(({ output }) => output)) : null, "low",
     );
     const script = (reply.match(/```(?:js|javascript)?[^\n]*\n([\s\S]*?)```/i)?.[1] ?? reply).trim();
     if (!script) throw new Error("The agent did not write a check.");
@@ -1208,6 +1229,68 @@ function App() {
     } else if (renewed) {
       setStatus(`The change is in place, and ${renewed} saved example${renewed === 1 ? " was" : "s were"} updated to the new behavior.`);
     }
+  }
+
+  /**
+   * Turns the examples given with the request into saved checks, once the first build has a page.
+   * An example that contradicts the request is still kept, since it is the user's more specific word, with a warning.
+   */
+  async function adoptDraftExamples(operation: Operation, context: RunContext, workspaceDir: string, tasks: WorkerTask[]) {
+    const drafts = context.draftExamples ?? [];
+    context.draftExamples = [];
+    for (const [index, draft] of drafts.entries()) {
+      if (operation.stopped) return;
+      setStatus(`Saved examples · Turning your example ${index + 1}/${drafts.length} into a check…`);
+      try {
+        const { example, conflict } = await createExample(operation, workspaceDir, draft.steps, draft.expect, context.mission, tasks);
+        await storeExample(workspaceDir, example);
+        if (conflict) warn(context, `Your example "${draft.steps} → ${draft.expect}" does not match the request: ${conflict} Triduo follows the example; delete it under Saved examples if it was a mistake.`);
+      } catch (error) {
+        if (operation.stopped) return;
+        warn(context, `Your example "${draft.steps}" could not be turned into a check. Add it again under Saved examples.`, error);
+      }
+    }
+  }
+
+  /** Asks the commander for examples that fit the request typed in the composer. */
+  async function suggestExamples() {
+    const goal = mission.trim();
+    if (!goal || suggesting || activeOperation.current) return;
+    const operation = exampleOperation();
+    setSuggesting(true);
+    setSuggestions([]);
+    setStatus(`Examples · ${AGENT_LABELS[commander]} is suggesting examples for your request…`);
+    try {
+      await operation.registered;
+      const reply = await requestAgent(operation, commander, SUGGEST_RULE, goal, null, null, "low");
+      let items: unknown = [];
+      try {
+        items = JSON.parse(reply.match(/\[[\s\S]*\]/)?.[0] ?? "[]");
+      } catch {
+        items = [];
+      }
+      const found = (Array.isArray(items) ? items : [])
+        .map((item) => ({ steps: String(item?.steps ?? "").trim().replace(/^when\s+/i, ""), expect: String(item?.expect ?? "").trim() }))
+        .filter(({ steps, expect }) => steps && expect)
+        .filter(({ steps, expect }) => !draftExamples.some((draft) => draft.steps === steps && draft.expect === expect))
+        .slice(0, 4);
+      setSuggestions(found);
+      setStatus(found.length ? "Examples · Select the suggestions you want Triduo to check." : "Examples · No examples fit this request; examples work for web pages.");
+    } catch (error) {
+      setStatus(`Could not suggest examples · ${errorMessage(error)}`);
+    } finally {
+      setSuggesting(false);
+      endExampleOperation(operation);
+    }
+  }
+
+  function addDraftExample() {
+    const steps = draftSteps.trim().replace(/^when\s+/i, "");
+    const expect = draftExpect.trim();
+    if (!steps || !expect) return;
+    setDraftExamples((drafts) => [...drafts, { steps, expect }]);
+    setDraftSteps("");
+    setDraftExpect("");
   }
 
   async function resolveConflict(update: boolean) {
@@ -1636,8 +1719,14 @@ function App() {
       setDeployArtifacts(result.artifacts);
       setAssetMeta(result.asset_meta);
       // Saved examples are acceptance criteria: a build that breaks one goes to repair like a failing test.
+      if (result.success && !result.web_preview && context.draftExamples?.length) {
+        context.draftExamples = [];
+        warn(context, "Your examples were not saved: examples are checked on web pages, and this result has none.");
+      }
       if (result.success && result.web_preview && result.output_dir) {
         try {
+          if (context.draftExamples?.length) await adoptDraftExamples(operation, context, result.output_dir, tasks);
+          if (operation.stopped) return;
           setStatus("Replaying saved examples in the browser…");
           const saved = await replayExamples(operation, result.output_dir);
           if (operation.stopped) return;
@@ -1830,15 +1919,19 @@ function App() {
       return;
     }
     if (!skipSetupCheck && !await setupReady(prerequisitesFor(goal), () => void handleStartCommand(true))) return;
-    await runMission(goal, workspacePath.trim() || null, missionPurpose);
+    const drafts = draftExamples;
+    setDraftExamples([]);
+    setSuggestions([]);
+    setDraftOpen(false);
+    await runMission(goal, workspacePath.trim() || null, missionPurpose, false, undefined, drafts);
   }
 
   /** Plans, builds, verifies, and reviews one mission, and reports what happened. */
   async function runMission(
-    goal: string, workspaceDir: string | null, purpose: Purpose, quiet = false, agreed?: ExampleConflict[],
+    goal: string, workspaceDir: string | null, purpose: Purpose, quiet = false, agreed?: ExampleConflict[], drafts: DraftExample[] = [],
   ): Promise<RunReport> {
     const report = newRunReport();
-    const context: RunContext = { mission: goal, workspaceDir, appliedFiles: {}, purpose, report, quiet };
+    const context: RunContext = { mission: goal, workspaceDir, appliedFiles: {}, purpose, report, quiet, draftExamples: drafts };
     // Each run from the composer is a new library entry; benchmark runs stay out of the library.
     const identity = quiet ? null : { id: `run-${Date.now()}`, startedAt: new Date().toISOString() };
     runIdentity.current = identity;
@@ -1865,7 +1958,7 @@ function App() {
           const conflicts = await findConflicts(operation, goal, goal, saved);
           if (operation.stopped) return report;
           if (conflicts.length) {
-            setExampleConflict({ items: conflicts, resume: () => void runMission(goal, workspaceDir, purpose, false, conflicts) });
+            setExampleConflict({ items: conflicts, resume: () => void runMission(goal, workspaceDir, purpose, false, conflicts, drafts) });
             setCommanderPlanLog("Waiting for your choice about the saved examples.");
             setStepStage("idle");
             setStatus("This request would break saved examples. Choose below whether to update them.");
@@ -1877,7 +1970,7 @@ function App() {
           saved = saved.filter(({ id }) => !agreed.some((item) => item.id === id));
         }
       }
-      const savedNote = examplesNote(saved);
+      const savedNote = examplesNote([...saved, ...drafts]);
       const brief = savedNote ? `${goal}\n\n${savedNote}` : goal;
       const instructions = [
         "You are the architecture commander. Choose a direct implementation for a simple task or delegate a multi-file or mixed-stack task.",
@@ -2277,6 +2370,71 @@ function App() {
           </button>
         )}
       </div>
+      {isHome && (
+        <div className="draft-examples">
+          {!draftOpen && draftExamples.length === 0 ? (
+            <button type="button" className="draft-toggle" onClick={() => setDraftOpen(true)}>
+              + Add examples that must work <span>(optional)</span>
+            </button>
+          ) : (
+            <div className="draft-panel">
+              <div className="draft-header">
+                <span>Examples that must work · Triduo checks the result against them and fixes it until they pass</span>
+                <button type="button" className="btn" disabled={!mission.trim() || suggesting || isRunning}
+                  title={mission.trim() ? "Suggest examples from your request" : "Describe what to build first"}
+                  onClick={() => void suggestExamples()}>
+                  {suggesting ? "Suggesting…" : "Suggest examples"}
+                </button>
+              </div>
+              {draftExamples.length > 0 && (
+                <ul className="example-list">
+                  {draftExamples.map((draft, index) => (
+                    <li key={`${index}-${draft.steps}`} className="example-item">
+                      <span className="example-status" aria-hidden="true">•</span>
+                      <div className="example-text">
+                        <span>When {draft.steps}</span>
+                        <span className="example-expect">Expect {draft.expect}</span>
+                      </div>
+                      <button type="button" className="library-delete" aria-label={`Remove the example: when ${draft.steps}`}
+                        onClick={() => setDraftExamples((drafts) => drafts.filter((_, at) => at !== index))}>
+                        ×
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {suggestions.length > 0 && (
+                <div className="draft-suggestions">
+                  {suggestions.map((suggestion, index) => (
+                    <button type="button" key={`${index}-${suggestion.steps}`} className="example-chip"
+                      onClick={() => {
+                        setDraftExamples((drafts) => [...drafts, suggestion]);
+                        setSuggestions((items) => items.filter((_, at) => at !== index));
+                      }}>
+                      + When {suggestion.steps} → {suggestion.expect}
+                    </button>
+                  ))}
+                  {suggestions.length > 1 && (
+                    <button type="button" className="example-chip"
+                      onClick={() => { setDraftExamples((drafts) => [...drafts, ...suggestions]); setSuggestions([]); }}>
+                      Add all
+                    </button>
+                  )}
+                </div>
+              )}
+              <div className="example-form" onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); addDraftExample(); }
+              }}>
+                <input className="feedback-input" type="text" aria-label="What the user does" placeholder="When I… (order 3 cakes at 4,000 won each)"
+                  value={draftSteps} onChange={(event) => setDraftSteps(event.target.value)} />
+                <input className="feedback-input" type="text" aria-label="What should happen" placeholder="I should see… (a total of 12,000 won)"
+                  value={draftExpect} onChange={(event) => setDraftExpect(event.target.value)} />
+                <button type="button" className="btn" disabled={!draftSteps.trim() || !draftExpect.trim()} onClick={addDraftExample}>Add</button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
     </>
   );
 
