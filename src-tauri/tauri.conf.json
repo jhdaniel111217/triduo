@@ -1,6 +1,6 @@
 {
   "productName": "Triduo",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "identifier": "com.triduo.app",
   "build": {
     "beforeDevCommand": "npm run dev",
