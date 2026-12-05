@@ -1610,7 +1610,7 @@ function App() {
         : `Visual review · ${AGENT_LABELS[owner.agent]} is checking the three Blender views…`);
     const previewPath = await join(result.output_dir, "preview_sheet.png");
     if (operation.stopped) return "";
-    const revision = await invoke<string | null>("critique_3d_render", {
+    const ask = (retryNote?: string) => invoke<string | null>("critique_3d_render", {
       runId: operation.id,
       agent: owner.agent,
       modelSettings: settingsFor(operation, owner.agent, context.reviewEffort ?? "low"),
@@ -1622,8 +1622,29 @@ function App() {
       assetMetaJson: JSON.stringify(result.asset_meta),
       bpyCode: sources.map(({ path, contents }) => `# file: ${path}\n${contents}`).join("\n\n"),
       finalCheck,
+      retryNote: retryNote ?? null,
     });
+    let revision = await ask();
     if (operation.stopped) return "";
+    // The reviewer answers with small SEARCH/REPLACE edits rather than a rewritten script, which keeps a
+    // correction quick. Edits that do not match the scripts go back to the reviewer once.
+    let edited: { path: string; contents: string }[] | null = null;
+    for (let attempt = 0; revision !== null && !finalCheck && revision.includes("<<<<<<< SEARCH"); attempt += 1) {
+      try {
+        edited = await invoke<{ path: string; contents: string }[]>("apply_script_edits", {
+          sources: sources.map(({ path, contents }) => ({ path, contents })),
+          reply: revision,
+        });
+        break;
+      } catch (error) {
+        if (attempt > 0 || operation.stopped) throw new Error(`The visual review's edits did not match the scripts: ${errorMessage(error)}`);
+        setStatus(`Visual review · ${AGENT_LABELS[owner.agent]} is redoing edits that did not match the scripts…`);
+        revision = await ask(
+          ` Your previous edits could not be applied:\n${errorMessage(error)}\nCopy every SEARCH block exactly from the current script, with enough lines to match only one place.`,
+        );
+        if (operation.stopped) return "";
+      }
+    }
     if (revision === null) {
       context.report.visualReview = "passed";
       context.report.reviewNotes.push(`Visual round ${round}: approved`);
@@ -1636,17 +1657,27 @@ function App() {
       return `${result.message} · Visual review still asked for changes: ${note}`;
     }
     const reason = revision.match(/^[ \t]*#[ \t]*review:[ \t]*(.+)$/im)?.[1].trim() ?? "changes without a stated reason";
-    context.report.reviewNotes.push(`Visual round ${round}: corrected ${reason}`);
+    const editedPaths = edited && edited.length > 1 ? ` (${edited.map(({ path }) => path).join(" and ")})` : "";
+    context.report.reviewNotes.push(`Visual round ${round}: corrected ${reason}${editedPaths}`);
 
-    const fenceEnd = revision.indexOf("\n");
-    const body = revision.slice(fenceEnd + 1).trimStart();
-    const header = body.match(/^(?:#|\/\/|--)\s*file(?:path)?:[ \t]*([^\r\n]+)\r?\n/);
-    const file = header
-      ? sources.find(({ path }) => path === header[1].trim().replace(/^[`"]|[`"]$/g, "").replace(/\\/g, "/"))
-      : sources.length === 1 ? sources[0] : undefined;
+    const fence = "```";
+    let correction: string;
+    let file: DeployResult["blender_sources"][number] | undefined;
+    if (edited) {
+      const first = edited[0].path;
+      file = sources.find(({ path }) => path === first);
+      correction = edited.map(({ path, contents }) => `${fence}python\n# file: ${path}\n${contents}\n${fence}`).join("\n\n");
+    } else {
+      // A whole corrected script, which a reviewer may still send.
+      const fenceEnd = revision.indexOf("\n");
+      const body = revision.slice(fenceEnd + 1).trimStart();
+      const header = body.match(/^(?:#|\/\/|--)\s*file(?:path)?:[ \t]*([^\r\n]+)\r?\n/);
+      file = header
+        ? sources.find(({ path }) => path === header[1].trim().replace(/^[`"]|[`"]$/g, "").replace(/\\/g, "/"))
+        : sources.length === 1 ? sources[0] : undefined;
+      correction = `${revision.slice(0, fenceEnd + 1)}# file: ${file?.path}\n${body.slice(header?.[0].length ?? 0)}`;
+    }
     if (!file) throw new Error("Visual review did not identify an existing Blender script.");
-
-    const correction = `${revision.slice(0, fenceEnd + 1)}# file: ${file.path}\n${body.slice(header?.[0].length ?? 0)}`;
     let revisedTasks = await mergeCorrections(tasks, correction, file.owner);
     if (operation.stopped) return "";
     setStatus("Rebuilding the Blender asset with the visual correction…");
