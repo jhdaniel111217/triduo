@@ -331,6 +331,19 @@ interface RunSummary {
 }
 
 /** Everything needed to show a past run again and keep refining it. */
+/** One message the user sent in a run, and how its work ended once a later message followed. */
+interface Turn {
+  text: string;
+  summary?: string;
+}
+
+/** The progress steps a run shows, and the stages each covers. */
+const PROGRESS_STEPS: { label: string; stages: Stage[] }[] = [
+  { label: "Plan", stages: ["planning"] },
+  { label: "Build", stages: ["coding"] },
+  { label: "Check", stages: ["deploying", "error"] },
+];
+
 interface RunRecord extends RunSummary {
   mission: string;
   purpose: Purpose;
@@ -346,6 +359,7 @@ interface RunRecord extends RunSummary {
   warnings: Notice[];
   error: Notice | null;
   seconds: number | null;
+  turns?: Turn[];
 }
 
 /** Starting points on the home screen. */
@@ -940,6 +954,9 @@ function App() {
     try { return localStorage.getItem(SIDEBAR_KEY) !== "false"; } catch { return true; }
   });
   const [teamOpen, setTeamOpen] = useState(false);
+  const [turns, setTurns] = useState<Turn[]>([]);
+  const [elapsed, setElapsed] = useState(0);
+  const threadRef = useRef<HTMLDivElement>(null);
   /** A newer Triduo release, found when the app opens. */
   const [update, setUpdate] = useState<Update | null>(null);
   const [updating, setUpdating] = useState(false);
@@ -973,6 +990,24 @@ function App() {
   const isHome = !hasStarted && currentRunId === null;
   const teamSummary = [commander, ...otherWorkers.filter((agent) => agent !== commander)]
     .map((agent) => PROVIDER_NAMES[agent]).join(" + ");
+
+  // The run timer ticks while work is in progress.
+  useEffect(() => {
+    if (!isRunning) return;
+    const tick = () => {
+      const started = activeOperation.current?.startedAt;
+      if (started !== undefined) setElapsed(Math.floor((performance.now() - started) / 1000));
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [isRunning]);
+
+  // A new message scrolls the conversation to its end, as in a chat.
+  useEffect(() => {
+    const thread = threadRef.current;
+    if (thread) thread.scrollTop = thread.scrollHeight;
+  }, [turns]);
 
   // Installed builds look for a newer release once at startup. Offline or a missing release is not an error.
   useEffect(() => {
@@ -1063,6 +1098,7 @@ function App() {
       warnings: reviewWarnings,
       error: deployErrorLog,
       seconds: totalSeconds,
+      turns,
     };
     try {
       await invoke("save_run_record", { record });
@@ -1079,6 +1115,7 @@ function App() {
     lastContext.current = null;
     setCurrentRunId(null);
     setMission("");
+    setTurns([]);
     setWorkerTasks([]);
     setDeployArtifacts([]);
     setAssetMeta(null);
@@ -1102,7 +1139,8 @@ function App() {
         appliedFiles: record.appliedFiles ?? {}, purpose: record.purpose ?? "game", report: newRunReport(),
       };
       setCurrentRunId(record.id);
-      setMission(record.mission);
+      setMission("");
+      setTurns(record.turns?.length ? record.turns : [{ text: record.mission }]);
       setWorkerTasks(record.tasks ?? []);
       setDeployArtifacts(record.artifacts ?? []);
       setAssetMeta(record.assetMeta ?? null);
@@ -1196,12 +1234,8 @@ function App() {
       setStatus("Saved example · It passes now, and Triduo will replay it after every change.");
       return;
     }
-    setStatus(`Saved example · The page does not match yet${example.last?.actual ? ` (found ${example.last.actual})` : ""}. Select Refine to fix the page.`);
-    const owner = workerTasks[pageOwner(workerTasks)];
-    if (owner) {
-      setWorkerTasks((tasks) => tasks.map((task) => task.id === owner.id && !task.feedbackInput.trim()
-        ? { ...task, feedbackInput: `Make the saved example pass: when ${example.steps}, expect ${example.expect}.` } : task));
-    }
+    setStatus(`Saved example · The page does not match yet${example.last?.actual ? ` (found ${example.last.actual})` : ""}. Send the suggested message to fix the page.`);
+    setMission((current) => current.trim() ? current : `Make the saved example pass: when ${example.steps}, expect ${example.expect}.`);
   }
 
   /** Saves the example the form describes, unless it contradicts the original request; then the user decides. */
@@ -2007,6 +2041,7 @@ function App() {
     setDraftExamples([]);
     setSuggestions([]);
     setDraftOpen(false);
+    setMission("");
     await runMission(goal, workspacePath.trim() || null, null, false, undefined, drafts);
   }
 
@@ -2015,6 +2050,7 @@ function App() {
     goal: string, workspaceDir: string | null, purpose: Purpose | null, quiet = false, agreed?: ExampleConflict[], drafts: DraftExample[] = [],
   ): Promise<RunReport> {
     const report = newRunReport();
+    if (!agreed) setTurns([{ text: goal }]);
     // Without a fixed purpose the commander chooses one in its plan; the request's own words are the fallback.
     const context: RunContext = {
       mission: goal, workspaceDir, appliedFiles: {}, purpose: purpose ?? detectPurpose(goal) ?? "game", report, quiet, draftExamples: drafts,
@@ -2241,13 +2277,13 @@ function App() {
     }
   }
 
-  async function handleSendFeedback(taskId: number, agreed?: ExampleConflict[]) {
+  async function handleSendFeedback(taskId: number, text: string, agreed?: ExampleConflict[]) {
     if (activeOperation.current || connectingAgent || exampleBusy) return;
     const index = workerTasks.findIndex(({ id }) => id === taskId);
     const task = workerTasks[index];
     const context = lastContext.current;
-    if (!task || !task.feedbackInput.trim() || !context) return;
-    const feedback = task.feedbackInput.trim();
+    const feedback = text.trim();
+    if (!task || !feedback || !context) return;
     const workspaceDir = context.workspaceDir;
 
     context.report = newRunReport();
@@ -2264,7 +2300,7 @@ function App() {
         const conflicts = await findConflicts(operation, context.mission, feedback, saved);
         if (operation.stopped) return;
         if (conflicts.length) {
-          setExampleConflict({ items: conflicts, resume: () => void handleSendFeedback(taskId, conflicts) });
+          setExampleConflict({ items: conflicts, resume: () => void handleSendFeedback(taskId, feedback, conflicts) });
           setStepStage("done");
           setStatus("This change would break saved examples. Choose below whether to update them.");
           return;
@@ -2312,34 +2348,68 @@ function App() {
     }
   }
 
+  /** The worker whose task a follow-up message most likely concerns, by the words they share. */
+  function taskForMessage(text: string) {
+    const words = new Set(text.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []);
+    let best = workerTasks.findIndex(({ agent }) => agent === commander);
+    let bestScore = 0;
+    workerTasks.forEach((task, index) => {
+      const score = (`${task.assignedRole} ${task.prompt}`.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? [])
+        .filter((word) => words.has(word)).length;
+      if (score > bestScore) { best = index; bestScore = score; }
+    });
+    return workerTasks[Math.max(0, best)];
+  }
+
+  const canRefine = !isHome && !isRunning && lastContext.current !== null && workerTasks.some(({ output }) => output);
+
+  function handleComposerSend() {
+    if (isRunning) return;
+    const text = mission.trim();
+    if (!canRefine) {
+      void handleStartCommand();
+      return;
+    }
+    const task = taskForMessage(text);
+    if (!text || !task || activeOperation.current || connectingAgent || exampleBusy) return;
+    setTurns((previous) => [
+      ...previous.map((turn, index) => index === previous.length - 1 ? { ...turn, summary: status } : turn),
+      { text },
+    ]);
+    setMission("");
+    void handleSendFeedback(task.id, text);
+  }
+
   const composer = (
     <>
-      <div className="feedback-bar">
-        <label htmlFor="workspace-path">Workspace</label>
-        <input
-          id="workspace-path"
-          className="feedback-input"
-          type="text"
-          placeholder="Existing folder path or leave blank for a new workspace"
-          value={workspacePath}
-          onChange={(event) => setWorkspacePath(event.target.value)}
-          disabled={isRunning || pickingWorkspace}
-        />
-        <button className="btn" onClick={handlePickWorkspace} disabled={isRunning || pickingWorkspace}>
-          Browse
-        </button>
-      </div>
+      {isHome && (
+        <div className="feedback-bar">
+          <label htmlFor="workspace-path">Workspace</label>
+          <input
+            id="workspace-path"
+            className="feedback-input"
+            type="text"
+            placeholder="Existing folder path or leave blank for a new workspace"
+            value={workspacePath}
+            onChange={(event) => setWorkspacePath(event.target.value)}
+            disabled={isRunning || pickingWorkspace}
+          />
+          <button className="btn" onClick={handlePickWorkspace} disabled={isRunning || pickingWorkspace}>
+            Browse
+          </button>
+        </div>
+      )}
       <div className="mission-box">
         <textarea
           className="mission-input"
           rows={2}
-          placeholder="Describe the software change or 3D asset you want to build."
+          placeholder={canRefine ? "Describe a change to this result" : "Describe the software change or 3D asset you want to build."}
           value={mission}
           onChange={(e) => setMission(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !isRunning) {
               e.preventDefault();
-              handleStartCommand();
+              handleComposerSend();
             }
           }}
         />
@@ -2385,14 +2455,10 @@ function App() {
             </button>
           ))}
         </div>
-        {totalSeconds !== null && (
-          <span className="run-timer">
-            Total time <strong>{formatDuration(totalSeconds)}</strong>
-          </span>
-        )}
         {!isRunning ? (
-          <button className="btn btn-primary mission-submit" onClick={() => void handleStartCommand()} disabled={connectingAgent !== null || pickingWorkspace}>
-            Run
+          <button className="btn btn-primary mission-submit" onClick={handleComposerSend}
+            disabled={connectingAgent !== null || pickingWorkspace || (!isHome && !mission.trim())}>
+            {canRefine ? "Send" : "Run"}
           </button>
         ) : (
           <button className="btn btn-danger mission-submit" onClick={handleStop}>
@@ -2842,36 +2908,44 @@ function App() {
             </div>
           ) : (
             <>
-              <div className="control-bar">
-                <div className="pipeline-steps">
-                  <span className={`step-badge ${stepStage === "planning" ? "active" : ["coding", "deploying", "done", "error"].includes(stepStage) ? "done" : ""}`}>
-                    01 · Plan
-                  </span>
-                  <span>→</span>
-                  <span className={`step-badge ${stepStage === "coding" ? "active" : ["deploying", "done", "error"].includes(stepStage) ? "done" : ""}`}>
-                    02 · Execute
-                  </span>
-                  <span>→</span>
-                  <span
-                    className={`step-badge ${stepStage === "deploying" ? "active" : stepStage === "done" ? reviewWarnings.length > 0 ? "warning" : "done" : ""}`}
-                    style={
-                      stepStage === "error"
-                        ? { borderColor: "rgba(244, 63, 94, 0.5)", color: "#fda4af", background: "rgba(244, 63, 94, 0.1)" }
-                        : undefined
-                    }
-                  >
-                    {stepStage === "error"
-                      ? "03 · Failed"
-                      : stepStage === "done" && reviewWarnings.length > 0
-                        ? "03 · Review incomplete"
-                        : stepStage === "done" && !deployArtifacts.some((item) => item.verified)
-                          ? "03 · Saved"
-                          : stepStage === "done" ? "03 · Verified" : "03 · Verify"}
-                  </span>
-                </div>
-              </div>
-              {composer}
-              <main className="workspace-content">
+              <div className="thread" ref={threadRef}>
+                <div className="thread-inner">
+                  {turns.map((turn, index) => (
+                    <div key={index} className="thread-turn">
+                      <div className="user-bubble">{turn.text}</div>
+                      {index < turns.length - 1 && turn.summary && <p className="turn-summary">{turn.summary}</p>}
+                    </div>
+                  ))}
+                  <section className="run-progress" aria-label="Progress">
+                    <ol className="progress-steps">
+                      {PROGRESS_STEPS.map((step, index) => {
+                        const current = PROGRESS_STEPS.findIndex(({ stages }) => stages.includes(stepStage));
+                        const state = stepStage === "done" || (current >= 0 && index < current) ? "done"
+                          : index === current ? (stepStage === "error" ? "failed" : "active") : "waiting";
+                        return (
+                          <li key={step.label} className={`progress-step ${state}`}>
+                            <span className="progress-icon" aria-hidden="true">{state === "done" ? "✓" : state === "failed" ? "!" : ""}</span>
+                            <span>{step.label}</span>
+                          </li>
+                        );
+                      })}
+                    </ol>
+                    <p className="progress-status" role="status">{status}</p>
+                    {workerTasks.length > 0 && (
+                      <ul className="progress-workers">
+                        {workerTasks.map((task) => (
+                          <li key={task.id}>
+                            <strong>{PROVIDER_NAMES[task.agent]}</strong>
+                            <span>{task.assignedRole}</span>
+                            <span className="progress-worker-state">{task.output ? "Written" : isRunning ? "Writing…" : "Not written"}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    <p className="progress-time">
+                      {isRunning ? `${formatDuration(elapsed)} so far` : totalSeconds !== null ? `Took ${formatDuration(totalSeconds)}` : ""}
+                    </p>
+                  </section>
                 {exampleConflict && (
                   <section className="conflict-card" role="alert" aria-labelledby="conflict-heading">
                     <h2 id="conflict-heading">
@@ -3017,50 +3091,7 @@ function App() {
                   </section>
                 )}
 
-                {workerTasks.length > 0 && (
-                  <section className="refine-section" aria-labelledby="refine-heading">
-                    <h2 id="refine-heading">Refine result</h2>
-                    {workerTasks.map((task) => (
-                      <form
-                        key={task.id}
-                        className="refine-form"
-                        onSubmit={(event) => {
-                          event.preventDefault();
-                          void handleSendFeedback(task.id);
-                        }}
-                      >
-                        {workerTasks.length > 1 && (
-                          <span className="role-tag" title="Commander’s suggested reasoning level">{AGENT_LABELS[task.agent]} · {task.assignedRole}{task.effort ? ` · ${task.effort.toUpperCase()}` : ""}</span>
-                        )}
-                        <input
-                          className="feedback-input"
-                          type="text"
-                          aria-label={`Refine ${AGENT_LABELS[task.agent]} output`}
-                          placeholder="Describe a change to this output"
-                          value={task.feedbackInput}
-                          onChange={(event) => {
-                            const feedbackInput = event.target.value;
-                            setWorkerTasks((previous) =>
-                              previous.map((item) => item.id === task.id ? { ...item, feedbackInput } : item),
-                            );
-                          }}
-                          onKeyDown={(event) => {
-                            if (event.key === "Enter" && event.nativeEvent.isComposing) event.preventDefault();
-                          }}
-                        />
-                        <button type="submit" className="btn" disabled={isRunning || !task.feedbackInput.trim()}>
-                          Refine
-                        </button>
-                      </form>
-                    ))}
-                  </section>
-                )}
 
-                {!hasStarted && (
-                  <div className="empty-state">
-                    <span>Connect your agents, choose a workspace, and select Run.</span>
-                  </div>
-                )}
 
                 {hasStarted && (
                   <details className="code-details">
@@ -3093,7 +3124,9 @@ function App() {
                     ))}
                   </details>
                 )}
-              </main>
+                </div>
+              </div>
+              <div className="thread-composer">{composer}</div>
             </>
           )}
         </div>
