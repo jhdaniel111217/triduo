@@ -922,6 +922,7 @@ function App() {
     try { return localStorage.getItem(SIDEBAR_KEY) !== "false"; } catch { return true; }
   });
   const [teamOpen, setTeamOpen] = useState(false);
+  const teamAnchor = useRef<HTMLDivElement>(null);
   const [library, setLibrary] = useState<RunSummary[]>([]);
   const [currentRunId, setCurrentRunId] = useState<string | null>(null);
   /** The library entry the current run saves into; null for benchmark runs and before the first run. */
@@ -950,7 +951,23 @@ function App() {
   const hasStarted = isRunning || totalSeconds !== null;
   const isHome = !hasStarted && currentRunId === null;
   const teamSummary = [commander, ...otherWorkers.filter((agent) => agent !== commander)]
-    .map((agent) => AGENT_LABELS[agent]).join(" + ");
+    .map((agent) => PROVIDER_NAMES[agent]).join(" + ");
+
+  useEffect(() => {
+    if (!teamOpen) return;
+    function dismissOutside(event: PointerEvent) {
+      if (event.target instanceof Node && !teamAnchor.current?.contains(event.target)) setTeamOpen(false);
+    }
+    function dismissOnEscape(event: KeyboardEvent) {
+      if (event.key === "Escape") setTeamOpen(false);
+    }
+    document.addEventListener("pointerdown", dismissOutside);
+    document.addEventListener("keydown", dismissOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", dismissOutside);
+      document.removeEventListener("keydown", dismissOnEscape);
+    };
+  }, [teamOpen]);
 
   useEffect(() => {
     try { localStorage.setItem(SIDEBAR_KEY, String(sidebarOpen)); } catch {
@@ -2256,45 +2273,34 @@ function App() {
             }
           }}
         />
-        <div className="team-anchor">
+        <div className="team-anchor" ref={teamAnchor}>
           <button type="button" className="btn team-button" aria-expanded={teamOpen} disabled={isRunning}
             title="Choose the commander and workers" onClick={() => setTeamOpen((open) => !open)}>
             Team · {teamSummary}
           </button>
           {teamOpen && (
             <div className="team-menu" role="group" aria-label="AI team">
-              <div className="agent-group">
-                <span className="group-label">Commander</span>
-                <div className="agent-pills">
-                  {ALL_AGENTS.map((agent) => (
-                    <button
-                      key={agent}
-                      className={`agent-chip ${commander === agent ? "selected-commander" : ""}`}
-                      onClick={() => handleSelectCommander(agent)}
-                      disabled={isRunning}
-                    >
-                      {AGENT_LABELS[agent]}
-                    </button>
-                  ))}
-                </div>
-
-                <span style={{ color: "rgba(255,255,255,0.08)" }}>|</span>
-
-                <span className="group-label">Workers</span>
-                <div className="agent-pills">
-                  {ALL_AGENTS.filter((a) => a !== commander).map((agent) => (
-                    <button
-                      key={agent}
-                      className={`agent-chip ${enabledWorkers[agent] ? "selected-worker" : ""}`}
-                      onClick={() => toggleWorker(agent)}
-                      disabled={isRunning}
-                    >
-                      {AGENT_LABELS[agent]}
-                    </button>
-                  ))}
-                </div>
+              <span className="team-row-label" id="team-commander">Commander</span>
+              <div className="team-options" role="radiogroup" aria-labelledby="team-commander">
+                {ALL_AGENTS.map((agent) => (
+                  <button key={agent} type="button" role="radio" aria-checked={commander === agent}
+                    className="team-option" disabled={isRunning} onClick={() => handleSelectCommander(agent)}>
+                    {PROVIDER_NAMES[agent]}
+                  </button>
+                ))}
               </div>
-              <button type="button" className="btn" onClick={() => setTeamOpen(false)}>Done</button>
+              <span className="team-row-label" id="team-helpers">Helpers</span>
+              <div className="team-options" role="group" aria-labelledby="team-helpers">
+                {ALL_AGENTS.map((agent) => (
+                  <button key={agent} type="button" aria-pressed={agent === commander || enabledWorkers[agent]}
+                    className="team-option" disabled={isRunning || agent === commander}
+                    title={agent === commander ? "Already on the team as the commander" : undefined}
+                    onClick={() => toggleWorker(agent)}>
+                    {PROVIDER_NAMES[agent]}
+                  </button>
+                ))}
+              </div>
+              <p className="team-note">The commander plans the work and builds part of it. Helpers build the rest at the same time.</p>
             </div>
           )}
         </div>
