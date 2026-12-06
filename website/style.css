@@ -69,18 +69,6 @@ a { color: inherit; }
 
 .nav nav a:hover { color: var(--text); }
 
-.lang {
-  padding: 6px 12px;
-  border: 1px solid var(--border-strong);
-  border-radius: 99px;
-  background: transparent;
-  color: var(--text-2);
-  font: inherit;
-  font-size: 13px;
-  cursor: pointer;
-}
-
-.lang:hover { color: var(--text); }
 
 /* Shared */
 main > section {
@@ -90,8 +78,6 @@ main > section {
 
 h1, h2, h3 { margin: 0; letter-spacing: -0.02em; }
 
-/* Korean wraps between words, not inside them. */
-html:lang(ko) body { word-break: keep-all; }
 
 h2 {
   font-size: clamp(26px, 3.4vw, 36px);
@@ -374,7 +360,6 @@ h1 {
 
 @media (max-width: 600px) {
   .nav nav { display: none; }
-  .lang { margin-left: auto; }
   .flow, .grid { grid-template-columns: 1fr; }
   .lead { font-size: 16px; }
 }
