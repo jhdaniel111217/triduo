@@ -468,6 +468,13 @@ body {
   flex-shrink: 0;
 }
 
+.result-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
 .result-meta,
 .result-path {
   color: var(--text-secondary);
@@ -1089,6 +1096,12 @@ body {
   border-radius: 10px;
   background: var(--bg-elevated);
   box-shadow: 0 12px 30px #0008;
+}
+
+/* The composer docked at the bottom of a run opens the menu upward, where there is room. */
+.thread-composer .team-menu {
+  top: auto;
+  bottom: calc(100% + 8px);
 }
 
 .team-row-label {

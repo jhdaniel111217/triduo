@@ -2,6 +2,7 @@ mod antigravity;
 mod browser_cli;
 mod model_settings;
 mod web_preview;
+mod workspace_tools;
 
 use antigravity::GoogleConnection;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -3367,6 +3368,25 @@ fn open_folder_in_explorer(folder_path: String) -> Result<String, String> {
         .map_err(|err| format!("Cannot open the folder: {err}"))
 }
 
+/// The code editors installed on this computer that a workspace can open in.
+#[tauri::command]
+async fn installed_editors() -> Vec<workspace_tools::Editor> {
+    tokio::task::spawn_blocking(workspace_tools::installed_editors).await.unwrap_or_default()
+}
+
+#[tauri::command]
+fn open_in_editor(editor: String, folder_path: String) -> Result<(), String> {
+    workspace_tools::open_in_editor(&editor, Path::new(&folder_path))
+}
+
+/// Commits the workspace and pushes it to a private GitHub repository. Returns its web address.
+#[tauri::command]
+async fn publish_to_github(folder_path: String, name_hint: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || workspace_tools::publish_to_github(Path::new(&folder_path), &name_hint))
+        .await
+        .map_err(|err| format!("The GitHub push stopped: {err}"))?
+}
+
 fn vscode_command() -> Command {
     #[cfg(windows)]
     {
@@ -4181,6 +4201,9 @@ pub fn run() {
             check_auth_status,
             agent_models,
             open_folder_in_explorer,
+            installed_editors,
+            open_in_editor,
+            publish_to_github,
             window_control,
             pick_workspace_folder,
             merge_output_files,

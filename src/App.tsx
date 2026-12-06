@@ -73,6 +73,12 @@ interface AssetMeta {
   mesh_count: number;
 }
 
+/** A code editor installed on this computer. */
+interface Editor {
+  id: string;
+  label: string;
+}
+
 interface DeployResult {
   success: boolean;
   message: string;
@@ -928,6 +934,8 @@ function App() {
   const [deployArtifacts, setDeployArtifacts] = useState<GeneratedArtifact[]>([]);
   const [assetMeta, setAssetMeta] = useState<AssetMeta | null>(null);
   const [outputDir, setOutputDir] = useState("");
+  const [editors, setEditors] = useState<Editor[]>([]);
+  const [pushing, setPushing] = useState(false);
   const [deployErrorLog, setDeployErrorLog] = useState<Notice | null>(null);
   const [reviewWarnings, setReviewWarnings] = useState<Notice[]>([]);
   const [isRunning, setIsRunning] = useState(false);
@@ -1504,6 +1512,33 @@ function App() {
   function handleOpenOutput() {
     void openFolder(outputDir);
   }
+
+  async function handleOpenInEditor(editor: Editor) {
+    try {
+      await invoke("open_in_editor", { editor: editor.id, folderPath: outputDir });
+    } catch (error) {
+      setStatus(errorMessage(error));
+    }
+  }
+
+  async function handlePushToGithub() {
+    setPushing(true);
+    setStatus("GitHub · Pushing the project to a private repository…");
+    try {
+      const url = await invoke<string>("publish_to_github", { folderPath: outputDir, nameHint: turns[0]?.text ?? "" });
+      setStatus(`GitHub · Pushed to ${url}`);
+      void openUrl(url).catch(() => {});
+    } catch (error) {
+      setStatus(`GitHub · ${errorMessage(error)}`);
+    } finally {
+      setPushing(false);
+    }
+  }
+
+  // The editors offered next to Open Folder.
+  useEffect(() => {
+    invoke<Editor[]>("installed_editors").then(setEditors).catch(() => {});
+  }, []);
 
   useEffect(() => {
     let mounted = true;
@@ -2998,9 +3033,20 @@ function App() {
                         )}
                       </div>
                       {outputDir && (
-                        <button type="button" className="btn btn-primary" onClick={handleOpenOutput}>
-                          Open Folder
-                        </button>
+                        <div className="result-actions">
+                          {editors.map((editor) => (
+                            <button key={editor.id} type="button" className="btn" onClick={() => void handleOpenInEditor(editor)}>
+                              Open in {editor.label}
+                            </button>
+                          ))}
+                          <button type="button" className="btn" disabled={pushing || isRunning} onClick={() => void handlePushToGithub()}
+                            title="Commit this folder and push it to a private repository on your GitHub account">
+                            {pushing ? "Pushing…" : "Push to GitHub"}
+                          </button>
+                          <button type="button" className="btn btn-primary" onClick={handleOpenOutput}>
+                            Open Folder
+                          </button>
+                        </div>
                       )}
                     </div>
 
