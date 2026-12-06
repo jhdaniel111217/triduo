@@ -2,6 +2,7 @@ mod antigravity;
 mod figma;
 mod browser_cli;
 mod model_settings;
+mod platform;
 mod web_preview;
 mod workspace_tools;
 
@@ -28,6 +29,9 @@ use std::os::windows::{fs::MetadataExt, process::CommandExt};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as _;
 
 const CORRECTION_FORMAT_ERROR_PREFIX: &str = "Invalid correction response: ";
 const CONTEXT_LIMIT: usize = 12_000;
@@ -311,6 +315,9 @@ impl GeneratedFile {
 fn hidden(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
+    // Its own process group, so stopping a run also stops the processes it started.
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd
 }
 
@@ -358,8 +365,8 @@ fn native_path(path: PathBuf) -> PathBuf {
 
 /// Where Triduo creates a new project folder for each run without a chosen workspace.
 fn projects_root() -> PathBuf {
-    env::var_os("USERPROFILE")
-        .map(|home| PathBuf::from(home).join("Documents"))
+    platform::home_dir()
+        .map(|home| home.join("Documents"))
         .unwrap_or_else(env::temp_dir)
         .join("Triduo_Projects")
 }
@@ -985,6 +992,19 @@ fn merge_output_files(
                 update.path
             ));
         }
+        // A SEARCH/REPLACE correction to a file the run generated is applied here, so an agent can
+        // fix a long script without writing it out again. A patch for a file that exists only on
+        // disk stays a patch and is applied when the files are written.
+        if contains_patch(&update.contents) {
+            let generated = groups
+                .iter()
+                .flatten()
+                .find(|file| file_key(&file.path) == key && !contains_patch(&file.contents));
+            if let Some(generated) = generated {
+                update.contents = apply_search_blocks(&generated.contents, &update.contents)
+                    .map_err(|error| format!("{CORRECTION_FORMAT_ERROR_PREFIX}{}: {error}", update.path))?;
+            }
+        }
         let current_owner = groups
             .iter()
             .position(|files| files.iter().any(|file| file_key(&file.path) == key));
@@ -1029,6 +1049,8 @@ PURPOSE = os.environ.get('TRIDUO_PURPOSE', 'game')
 # Above this many triangles, a scene keeps repeated objects as copies of one shared mesh, so each
 # shape is stored once in the blend file and the GLB instead of once per copy.
 SHARE_ABOVE = int(os.environ.get('TRIDUO_SHARE_ABOVE', '700000'))
+# Above this, the saved scene opens with lighter viewport-only detail; renders keep the full detail.
+VIEWPORT_LIGHT_ABOVE = int(os.environ.get('TRIDUO_VIEWPORT_LIGHT_ABOVE', '300000'))
 
 
 def mesh_objects():
@@ -1199,8 +1221,13 @@ def merge_repeated_fill(objects, low, high, keep_shared):
     return merged
 
 
-def light_viewport(objects, low, high):
-    """Opens the saved file in the solid view, which stays smooth on large scenes, and draws fog as wire."""
+def light_viewport(objects, low, high, heavy):
+    """
+    Opens the saved file in the solid view, which stays smooth on large scenes, and draws fog as wire.
+    On a heavy scene it also lowers what only the viewport uses: subdivision levels, how much hair and
+    particles it draws, and its Cycles samples. Renders keep their own settings and full detail.
+    Returns the subdivision levels to put back before exporting, which measures the viewport levels.
+    """
     span = max((Vector(high) - Vector(low)).length, 1.0)
     for obj in objects:
         if volume_only(obj):
@@ -1212,6 +1239,34 @@ def light_viewport(objects, low, high):
                     space.shading.type = 'SOLID'
                     space.shading.color_type = 'MATERIAL'
                     space.clip_end = max(space.clip_end, span * 3)
+    restore = []
+    if not heavy:
+        return restore
+    for obj in objects:
+        for modifier in obj.modifiers:
+            if modifier.type in ('SUBSURF', 'MULTIRES') and modifier.levels > 1:
+                restore.append((modifier, modifier.levels))
+                modifier.levels = 1
+        for system in obj.particle_systems:
+            if system.settings.count > 10000 and system.settings.display_percentage > 10:
+                system.settings.display_percentage = 10
+    scene = bpy.context.scene
+    try:
+        # 0 means no limit.
+        scene.cycles.preview_samples = min(scene.cycles.preview_samples or 32, 32)
+        scene.cycles.use_preview_denoising = True
+    except AttributeError:
+        pass
+    try:
+        scene.eevee.taa_samples = min(scene.eevee.taa_samples or 16, 16)
+    except AttributeError:
+        pass
+    try:
+        scene.render.preview_pixel_size = '2'
+    except (AttributeError, TypeError):
+        pass
+    print(f'TRIDUO_LIGHT_VIEWPORT subdivisions={len(restore)}', flush=True)
+    return restore
 
 
 def recalculate_normals(objects, keep_shared):
@@ -1671,11 +1726,17 @@ def main():
     args = sys.argv[sys.argv.index('--') + 1:]
     staging = Path(args[0])
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    for index, (script_name, source_name) in enumerate(zip(args[1::2], args[2::2])):
-        script = Path(script_name)
+    scripts = list(zip(args[1::2], args[2::2]))
+    # Every script is compiled before any of them runs, so a syntax error in a later file fails in
+    # seconds instead of after the earlier scripts have built a heavy scene.
+    compiled = []
+    for index, (script_name, source_name) in enumerate(scripts):
         print(f'TRIDUO_BLENDER_BLOCK={index}', flush=True)
-        namespace = {'__name__': '__main__', '__file__': str(script), 'bpy': bpy}
-        exec(compile(Path(source_name).read_bytes(), str(script), 'exec'), namespace)
+        compiled.append(compile(Path(source_name).read_bytes(), str(Path(script_name)), 'exec'))
+    for index, ((script_name, _), code) in enumerate(zip(scripts, compiled)):
+        print(f'TRIDUO_BLENDER_BLOCK={index}', flush=True)
+        namespace = {'__name__': '__main__', '__file__': str(Path(script_name)), 'bpy': bpy}
+        exec(code, namespace)
 
     if bpy.context.object and bpy.context.object.mode != 'OBJECT':
         bpy.ops.object.mode_set(mode='OBJECT')
@@ -1720,7 +1781,7 @@ def main():
 
     if scene_mode and merge_repeated_fill(objects, low, high, keep_shared):
         objects = mesh_objects()
-    light_viewport(objects, low, high)
+    restore_levels = light_viewport(objects, low, high, scene_mode and triangles > VIEWPORT_LIGHT_ABOVE)
 
     units = scene.unit_settings.scale_length
     metadata = {
@@ -1737,6 +1798,9 @@ def main():
         metadata['shared_copies'] = shared_copies(objects)
     if 'FINISHED' not in bpy.ops.wm.save_as_mainfile(filepath=str(staging / 'asset.blend')):
         raise RuntimeError('Blender could not save the normalized blend file.')
+    # The exports, their triangle check, and the previews use the detail the budget measured.
+    for modifier, levels in restore_levels:
+        modifier.levels = levels
     if 'FINISHED' not in bpy.ops.export_scene.gltf(
         filepath=str(staging / 'asset.glb'), export_format='GLB', use_selection=False,
         use_active_scene=True, export_apply=True
@@ -1854,6 +1918,15 @@ fn terminate_run_child(child: &mut Child) {
         let mut taskkill = Command::new("taskkill.exe");
         taskkill.args(["/F", "/T", "/PID", &child.id().to_string()]);
         let _ = hidden(taskkill.stdout(Stdio::null()).stderr(Stdio::null())).status();
+    }
+    // npm and other tools start processes of their own; they share the child's process group.
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-KILL", &format!("-{}", child.id())])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -2128,6 +2201,12 @@ fn docker_executable() -> Option<PathBuf> {
         .unwrap_or_default();
     let desktop = env::var_os("ProgramFiles")
         .map(|dir| PathBuf::from(dir).join(r"Docker\Docker\resources\bin").join(name));
+    #[cfg(target_os = "macos")]
+    let desktop = desktop.into_iter().chain([
+        PathBuf::from("/Applications/Docker.app/Contents/Resources/bin/docker"),
+        PathBuf::from("/usr/local/bin/docker"),
+        PathBuf::from("/opt/homebrew/bin/docker"),
+    ]);
     on_path.into_iter().chain(desktop).find(|path| path.is_file())
 }
 
@@ -2779,10 +2858,23 @@ fn find_blender_executable() -> Option<PathBuf> {
     }
     #[cfg(not(windows))]
     {
-        env::split_paths(&env::var_os("PATH").unwrap_or_default())
-            .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join("blender"))
-            .find(|path| path.is_file())
+        #[cfg(target_os = "macos")]
+        let app = [
+            Some(PathBuf::from("/Applications")),
+            platform::home_dir().map(|home| home.join("Applications")),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|dir| dir.join("Blender.app/Contents/MacOS/Blender"))
+        .find(|path| path.is_file());
+        #[cfg(not(target_os = "macos"))]
+        let app: Option<PathBuf> = None;
+        app.or_else(|| {
+            env::split_paths(&env::var_os("PATH").unwrap_or_default())
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join("blender"))
+                .find(|path| path.is_file())
+        })
     }
 }
 
@@ -4338,6 +4430,8 @@ async fn execute_cli_step(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "macos")]
+    platform::extend_macos_path();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -4546,6 +4640,21 @@ mod tests {
         let broken_original = vec![("gemini".into(), "```text\n# file: sample.txt".into())];
         let error = merge_output_files(broken_original, fixed.into(), 0).unwrap_err();
         assert!(!error.starts_with(CORRECTION_FORMAT_ERROR_PREFIX));
+    }
+
+    #[test]
+    fn search_replace_corrections_edit_generated_files() {
+        let original = vec![(
+            "gemini".into(),
+            "```python\n# file: scene.py\nimport bpy\nsize = 1\nprint(size)\n```".into(),
+        )];
+        let patch = "```python\n# file: scene.py\n<<<<<<< SEARCH\nsize = 1\n=======\nsize = 2\n>>>>>>> REPLACE\n```";
+        let merged = merge_output_files(original.clone(), patch.into(), 0).unwrap();
+        assert!(merged[0].1.contains("import bpy\nsize = 2\nprint(size)"));
+        assert!(!merged[0].1.contains("SEARCH"));
+        let missing = "```python\n# file: scene.py\n<<<<<<< SEARCH\nsize = 9\n=======\nsize = 2\n>>>>>>> REPLACE\n```";
+        let error = merge_output_files(original, missing.into(), 0).unwrap_err();
+        assert!(error.starts_with(CORRECTION_FORMAT_ERROR_PREFIX));
     }
 
     #[test]

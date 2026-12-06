@@ -129,6 +129,19 @@ fn served_root(entry: &WebEntry, cancellation: &RunCancellation) -> Result<PathB
         .ok_or_else(|| "The web build did not produce an index.html in dist, build, or out.".into())
 }
 
+#[cfg(target_os = "macos")]
+pub fn find_browser() -> Option<PathBuf> {
+    let roots = [Some(PathBuf::from("/Applications")), super::platform::home_dir().map(|home| home.join("Applications"))];
+    [
+        "Google Chrome.app/Contents/MacOS/Google Chrome",
+        "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    ]
+    .iter()
+    .flat_map(|relative| roots.iter().flatten().map(move |root| root.join(relative)))
+    .find(|path| path.is_file())
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn find_browser() -> Option<PathBuf> {
     let roots = ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"]
         .iter()

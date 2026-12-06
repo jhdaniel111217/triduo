@@ -13,7 +13,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::os::windows::process::CommandExt;
 
 const SERVER_VERSION: &str = "1.5.2";
+#[cfg(windows)]
 const SERVER_EXE: &str = "agy_acp_server.exe";
+#[cfg(not(windows))]
+const SERVER_EXE: &str = "agy_acp_server.par";
 const SESSION_MARKER: &str = "gemini-session-confirmed";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
@@ -158,7 +161,8 @@ impl GoogleConnection {
 }
 
 // Release artifacts and hashes are published by Google in the ACP Registry.
-fn install_server(install_dir: &Path) -> Result<(), String> {
+#[cfg(windows)]
+fn server_release() -> Result<(String, &'static str), String> {
     let (arch, sha256) = match env::consts::ARCH {
         "x86_64" => (
             "x86_64",
@@ -174,21 +178,45 @@ fn install_server(install_dir: &Path) -> Result<(), String> {
             )
         }
     };
-    let url = format!("https://dl.google.com/agy-extensions/releases/windows/agy-acp-server-{SERVER_VERSION}-windows-{arch}.zip");
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let staging = install_dir.with_extension(format!("installing-{}-{nonce}", std::process::id()));
-    fs::create_dir_all(&staging).map_err(|error| format!("Gemini 설치 폴더 생성 실패: {error}"))?;
+    Ok((
+        format!("https://dl.google.com/agy-extensions/releases/windows/agy-acp-server-{SERVER_VERSION}-windows-{arch}.zip"),
+        sha256,
+    ))
+}
 
-    let result = (|| {
-        let mut cmd = Command::new("powershell.exe");
-        cmd.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            r#"
+#[cfg(target_os = "macos")]
+fn server_release() -> Result<(String, &'static str), String> {
+    let (arch, sha256) = match env::consts::ARCH {
+        "aarch64" => (
+            "arm64",
+            "123a16d5c40a8ac99e20f01a62b68dd860fd96b1c528dfb8eaa37ca8733d4845",
+        ),
+        "x86_64" => (
+            "x86_64",
+            "92addb5580577b5356d35484d72d1a113d9c5312ad766bcb304983aa8e3fbb06",
+        ),
+        _ => return Err("이 Mac에는 Gemini 연결 구성 요소가 제공되지 않습니다.".to_string()),
+    };
+    Ok((
+        format!("https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-{SERVER_VERSION}-darwin-{arch}.zip"),
+        sha256,
+    ))
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn server_release() -> Result<(String, &'static str), String> {
+    Err("이 운영체제에서는 Gemini 연결이 아직 지원되지 않습니다.".to_string())
+}
+
+/// Downloads the release archive into `staging`, checks its hash, and unpacks it into `staging/server`.
+#[cfg(windows)]
+fn download_command(staging: &Path, url: &str, sha256: &str) -> Command {
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        r#"
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -199,13 +227,48 @@ if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $env:TRIDUO_
 }
 Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $env:TRIDUO_AGY_STAGE 'server')
 "#,
-        ]);
-        cmd.env("TRIDUO_AGY_STAGE", &staging)
-            .env("TRIDUO_AGY_URL", url)
-            .env("TRIDUO_AGY_SHA256", sha256);
-        #[cfg(windows)]
-        cmd.creation_flags(super::CREATE_NO_WINDOW);
-        let output = cmd
+    ]);
+    cmd.env("TRIDUO_AGY_STAGE", staging)
+        .env("TRIDUO_AGY_URL", url)
+        .env("TRIDUO_AGY_SHA256", sha256);
+    cmd.creation_flags(super::CREATE_NO_WINDOW);
+    cmd
+}
+
+/// Downloads the release archive into `staging`, checks its hash, and unpacks it into `staging/server`.
+#[cfg(not(windows))]
+fn download_command(staging: &Path, url: &str, sha256: &str) -> Command {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        r#"set -e
+archive="$TRIDUO_AGY_STAGE/server.zip"
+curl -fsSL --max-time 240 -o "$archive" "$TRIDUO_AGY_URL"
+actual=$(shasum -a 256 "$archive" | awk '{print $1}')
+if [ "$actual" != "$TRIDUO_AGY_SHA256" ]; then
+    echo 'Antigravity archive checksum mismatch' >&2
+    exit 1
+fi
+unzip -q "$archive" -d "$TRIDUO_AGY_STAGE/server"
+"#,
+    ]);
+    cmd.env("TRIDUO_AGY_STAGE", staging)
+        .env("TRIDUO_AGY_URL", url)
+        .env("TRIDUO_AGY_SHA256", sha256);
+    cmd
+}
+
+fn install_server(install_dir: &Path) -> Result<(), String> {
+    let (url, sha256) = server_release()?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let staging = install_dir.with_extension(format!("installing-{}-{nonce}", std::process::id()));
+    fs::create_dir_all(&staging).map_err(|error| format!("Gemini 설치 폴더 생성 실패: {error}"))?;
+
+    let result = (|| {
+        let output = download_command(&staging, &url, sha256)
             .output()
             .map_err(|error| format!("Gemini 설치 시작 실패: {error}"))?;
         if !output.status.success() {
@@ -219,6 +282,13 @@ Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $env:TRIDUO_AGY
         let extracted = staging.join("server");
         if !extracted.join(SERVER_EXE).is_file() {
             return Err("Gemini 설치 파일에 실행 프로그램이 없습니다.".to_string());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let program = extracted.join(SERVER_EXE);
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
+                .map_err(|error| format!("Gemini 실행 권한 설정 실패: {error}"))?;
         }
         if let Err(error) = fs::rename(extracted, install_dir) {
             // Another Triduo instance may have finished installing the same release.
@@ -327,6 +397,11 @@ impl RpcError {
 impl Connection {
     fn start(exe: &Path, cancellation: Option<&RunCancellation>) -> Result<Self, String> {
         let mut cmd = Command::new(exe);
+        // The macOS server looks for its files next to itself.
+        #[cfg(not(windows))]
+        if let Some(dir) = exe.parent() {
+            cmd.current_dir(dir);
+        }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

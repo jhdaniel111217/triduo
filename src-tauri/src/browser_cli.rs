@@ -1,3 +1,4 @@
+#[cfg(windows)]
 use std::env;
 use std::io;
 use std::path::PathBuf;
@@ -14,8 +15,13 @@ pub struct BrowserCli {
     pub label: &'static str,
     pub prompt_args: &'static [&'static str],
     binary: &'static str,
+    #[cfg_attr(not(windows), allow(dead_code))]
     install_path: (&'static str, &'static str),
+    #[cfg_attr(not(windows), allow(dead_code))]
     installer: &'static str,
+    /// The macOS and Linux install script, run with `curl | bash`.
+    #[cfg_attr(windows, allow(dead_code))]
+    unix_installer: &'static str,
     login_args: &'static [&'static str],
     status_args: &'static [&'static str],
 }
@@ -27,6 +33,7 @@ const CHATGPT: BrowserCli = BrowserCli {
     binary: "codex",
     install_path: ("LOCALAPPDATA", r"Programs\OpenAI\Codex\bin"),
     installer: "https://chatgpt.com/codex/install.ps1",
+    unix_installer: "https://chatgpt.com/codex/install.sh",
     login_args: &["login"],
     status_args: &["login", "status"],
 };
@@ -38,6 +45,7 @@ const CLAUDE: BrowserCli = BrowserCli {
     binary: "claude",
     install_path: ("USERPROFILE", r".local\bin"),
     installer: "https://claude.ai/install.ps1",
+    unix_installer: "https://claude.ai/install.sh",
     login_args: &["auth", "login"],
     status_args: &["auth", "status"],
 };
@@ -110,6 +118,12 @@ impl BrowserCli {
         Ok(())
     }
 
+    #[cfg(not(windows))]
+    fn find_executable(self) -> Option<PathBuf> {
+        super::platform::find_unix_tool(self.binary)
+    }
+
+    #[cfg(windows)]
     fn find_executable(self) -> Option<PathBuf> {
         let (root_variable, directory) = self.install_path;
         let native_dir = env::var_os(root_variable).map(|root| PathBuf::from(root).join(directory));
@@ -127,7 +141,19 @@ impl BrowserCli {
     }
 
     fn install(self) -> Result<(), String> {
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = Command::new("/bin/bash");
+            command.args([
+                "-c",
+                r#"set -o pipefail; curl -fsSL --max-time 120 "$TRIDUO_CLI_INSTALLER" | bash"#,
+            ]);
+            command.env("TRIDUO_CLI_INSTALLER", self.unix_installer);
+            command
+        };
+        #[cfg(windows)]
         let mut command = Command::new("powershell.exe");
+        #[cfg(windows)]
         command.args([
             "-NoLogo",
             "-NoProfile",
@@ -140,6 +166,7 @@ $installer = Invoke-RestMethod -Uri $env:TRIDUO_CLI_INSTALLER -TimeoutSec 60
 & ([scriptblock]::Create([string]$installer))
 "#,
         ]);
+        #[cfg(windows)]
         command.env("TRIDUO_CLI_INSTALLER", self.installer);
         if self.agent == "chatgpt" {
             command.env("CODEX_NON_INTERACTIVE", "1");

@@ -2,6 +2,7 @@
 //! repository the user owns.
 
 use serde::Serialize;
+#[cfg(windows)]
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,7 +28,34 @@ const EDITORS: [(&str, &str, &str, &str); 2] = [
     ("cursor", "Cursor", "Cursor.exe", "cursor"),
 ];
 
+/// The editor's app bundle in /Applications or ~/Applications.
+#[cfg(target_os = "macos")]
+fn editor_executable(id: &str) -> Option<PathBuf> {
+    let app = match id {
+        "vscode" => "Visual Studio Code.app",
+        "cursor" => "Cursor.app",
+        _ => return None,
+    };
+    [Some(PathBuf::from("/Applications")), super::platform::home_dir().map(|home| home.join("Applications"))]
+        .into_iter()
+        .flatten()
+        .map(|dir| dir.join(app))
+        .find(|candidate| candidate.is_dir())
+}
+
+/// The editor's command on PATH.
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn editor_executable(id: &str) -> Option<PathBuf> {
+    let name = match id {
+        "vscode" => "code",
+        "cursor" => "cursor",
+        _ => return None,
+    };
+    super::platform::find_unix_tool(name)
+}
+
 /// The editor's own program, from its usual install folders or from its command on PATH.
+#[cfg(windows)]
 fn editor_executable(id: &str) -> Option<PathBuf> {
     let (_, _, exe, folder) = EDITORS.iter().find(|editor| editor.0 == id)?;
     let installed = [
@@ -63,7 +91,15 @@ pub fn open_in_editor(editor: &str, folder: &Path) -> Result<(), String> {
         return Err("The folder no longer exists.".into());
     }
     let exe = editor_executable(editor).ok_or("That editor is not installed.")?;
-    Command::new(exe)
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = Command::new("open");
+        command.arg("-a").arg(exe);
+        command
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut command = Command::new(exe);
+    command
         .arg(folder)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -73,7 +109,19 @@ pub fn open_in_editor(editor: &str, folder: &Path) -> Result<(), String> {
         .map_err(|err| format!("Cannot open the editor: {err}"))
 }
 
+/// The GitHub CLI, on PATH or where Homebrew puts it.
+#[cfg(not(windows))]
+fn github_cli() -> Option<PathBuf> {
+    super::platform::find_unix_tool("gh")
+}
+
+#[cfg(not(windows))]
+fn git_executable() -> Option<PathBuf> {
+    super::platform::find_unix_tool("git")
+}
+
 /// The GitHub CLI, where its installer puts it or on PATH.
+#[cfg(windows)]
 fn github_cli() -> Option<PathBuf> {
     let installed = env::var_os("ProgramFiles")
         .map(|root| PathBuf::from(root).join(r"GitHub CLI\gh.exe"))
@@ -85,6 +133,7 @@ fn github_cli() -> Option<PathBuf> {
     })
 }
 
+#[cfg(windows)]
 fn git_executable() -> Option<PathBuf> {
     let installed = env::var_os("ProgramFiles")
         .map(|root| PathBuf::from(root).join(r"Git\cmd\git.exe"))
@@ -114,7 +163,38 @@ fn run(program: &Path, args: &[&str], dir: &Path) -> Result<String, String> {
     }
 }
 
+/// Opens a Terminal window where the user signs in to GitHub, installing the GitHub CLI with
+/// Homebrew first if needed.
+#[cfg(target_os = "macos")]
+fn open_github_sign_in(gh: Option<&Path>) -> Result<(), String> {
+    let quoted = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', r"'\''"));
+    let script = match gh {
+        Some(gh) => format!("{} auth login --web --git-protocol https", quoted(gh)),
+        None => "brew install gh && gh auth login --web --git-protocol https".to_string(),
+    };
+    let apple_string = script.replace('\\', "\\\\").replace('"', "\\\"");
+    Command::new("osascript")
+        .args([
+            "-e",
+            &format!("tell application \"Terminal\" to do script \"{apple_string}\""),
+            "-e",
+            "tell application \"Terminal\" to activate",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("Cannot open GitHub sign-in: {err}"))
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn open_github_sign_in(_gh: Option<&Path>) -> Result<(), String> {
+    Err("Run `gh auth login --web` in a terminal to sign in to GitHub.".into())
+}
+
 /// Opens a console where the user signs in to GitHub, installing the GitHub CLI first if needed.
+#[cfg(windows)]
 fn open_github_sign_in(gh: Option<&Path>) -> Result<(), String> {
     let quoted = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "''"));
     let script = match gh {

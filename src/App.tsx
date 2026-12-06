@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -885,9 +885,21 @@ function repairRequest(
   operation: Operation, context: { mission: string; workspaceDir: string | null }, tasks: WorkerTask[], task: WorkerTask, result: DeployResult,
   agent: AgentType = task.agent,
 ) {
+  // Long files are fixed with SEARCH/REPLACE edits: writing a 4,000-line script out again takes minutes.
+  // A malformed output has nothing to match, so it is still regenerated whole.
+  const malformed = result.message === "Invalid generated output";
+  const editRule = malformed ? "" :
+    "Fix generated files with SEARCH/REPLACE blocks too, under the file's path header: copy each SEARCH exactly from the current file " +
+    "with just enough lines to match one place, and change only what the fix needs. Return a whole file only when it is under 150 lines. ";
+  // Every worker's full output is only sent while it is small; otherwise the failing task's files are enough.
+  const allOutputs = tasks.map(({ agent, assignedRole, output }) => ({ agent, assignedRole, output }));
+  const fullContext = JSON.stringify(allOutputs);
+  const previousOutput = malformed || fullContext.length <= 60_000
+    ? fullContext
+    : JSON.stringify(allOutputs.filter((_, index) => tasks[index] === task));
   return (retryNote = "") => requestAgent(
     operation, agent,
-    `Fix the reported verification error. ${FILE_RULE}\nReturn the changed file blocks only. If the entire output was malformed, regenerate every file block for the affected task. ` +
+    `Fix the reported verification error. ${FILE_RULE}\n${editRule}Return the changed file blocks only. If the entire output was malformed, regenerate every file block for the affected task. ` +
       `Fix the cause, and check the rest of the file for the same mistake.${retryNote}`,
     [
       context.mission,
@@ -896,7 +908,7 @@ function repairRequest(
       errorExcerpt(tasks, result.failed_file, result.error_log),
     ].filter(Boolean).join("\n\n"),
     context.workspaceDir,
-    JSON.stringify(tasks.map(({ agent, assignedRole, output }) => ({ agent, assignedRole, output }))),
+    previousOutput,
     task.effort ?? "medium",
   );
 }
@@ -915,7 +927,7 @@ async function requestFormattedCorrection(
     if (operation.stopped) return tasks;
     const message = errorMessage(error);
     if (!message.startsWith(CORRECTION_FORMAT_ERROR_PREFIX)) throw error;
-    const retry = await request(`\nYour previous correction was rejected. ${message} Regenerate the changed files in complete fenced blocks, with a file header inside each block and a closing fence.`);
+    const retry = await request(`\nYour previous correction was rejected. ${message} Regenerate the changed files in complete fenced blocks, with a file header inside each block and a closing fence. If a SEARCH block did not match, return that file whole instead of editing it.`);
     if (operation.stopped) return tasks;
     return mergeCorrections(tasks, retry, fallbackIndex);
   }
@@ -962,6 +974,11 @@ function App() {
   const [deployArtifacts, setDeployArtifacts] = useState<GeneratedArtifact[]>([]);
   const [assetMeta, setAssetMeta] = useState<AssetMeta | null>(null);
   const [outputDir, setOutputDir] = useState("");
+  // Saved examples replay on web pages, so a Blender run has no use for them.
+  const isBlenderRun = useMemo(
+    () => workerTasks.some((task) => /^\s*(import bpy|from bpy\b)/m.test(task.output ?? "")),
+    [workerTasks],
+  );
   const [editors, setEditors] = useState<Editor[]>([]);
   const [pushing, setPushing] = useState(false);
   const [githubNote, setGithubNote] = useState<{ text: string; url?: string; failed?: boolean } | null>(null);
@@ -2224,6 +2241,8 @@ function App() {
         "Put the shared integration contract in architecture. Triduo sends it to every worker at the start. Include relevant paths, interfaces, conventions, or fixed layout coordinates. Each worker prompt should define what that worker owns.",
         "Use depends_on only if a worker needs another assigned worker’s actual completed output as input and you cannot specify the needed information in the shared contract. Shared interfaces, shared coordinates, final assembly, and final review alone do not require a wait. Use [] whenever the worker can start from the plan. Avoid dependency cycles.",
         "For a 3D worker, request complete Blender Python code using import bpy. Coordinate units, placement, connection points, and scene ownership up front so workers can model independently whenever possible.",
+        "Tell every 3D worker to keep each script compact, at most about 800 lines: build repeated things such as trees, rocks, windows, furniture, and lights " +
+          "with functions, loops, and small data tables with seeded random variation instead of writing each one out. A long script takes minutes to write and to repair.",
         "Triduo installs dependencies, builds, and runs each project's standard test command (npm test, cargo test, pytest, or dotnet test), and sends failures back for repair. For software, have the owning worker include focused automated tests for the core behavior.",
         "Triduo opens a web page (an index.html, built first when package.json has a build script) in a browser and reviews a screenshot and the console. For a web project, have the owning worker include the page entry and its styling.",
         "Users open a web page without a build step by double-clicking index.html, and browsers block ES modules and local fetches on file://. " +
@@ -3230,7 +3249,7 @@ function App() {
                   </section>
                 )}
 
-                {outputDir && !assetMeta && (
+                {outputDir && !assetMeta && !isBlenderRun && (
                   <section className="examples-card" aria-labelledby="examples-heading">
                     <div className="results-header">
                       <div>
