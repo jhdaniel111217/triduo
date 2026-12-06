@@ -1,4 +1,5 @@
 mod antigravity;
+mod figma;
 mod browser_cli;
 mod model_settings;
 mod web_preview;
@@ -71,10 +72,14 @@ impl Purpose {
     }
 }
 const PREVIEW_FILE: &str = "preview_sheet.png";
-const ASSET_FILES: [(&str, &str); 5] = [
+const ASSET_FILES: [(&str, &str); 9] = [
     ("asset.glb", "glb"),
     ("asset.fbx", "fbx"),
     ("asset.blend", "blend"),
+    ("roblox/model.fbx", "roblox"),
+    ("unity/model.fbx", "unity"),
+    ("godot/model.glb", "godot"),
+    ("IMPORT.md", "guide"),
     ("asset_meta.json", "metadata"),
     (PREVIEW_FILE, "preview"),
 ];
@@ -174,6 +179,9 @@ pub struct AssetMeta {
     /// Share of the final shot's pixels that are near black, 0 to 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hero_dark_share: Option<f64>,
+    /// What a game engine may refuse in its copy, such as a Roblox mesh over the triangle limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_warnings: Option<Vec<String>>,
 }
 
 /// A final shot darker than this median brightness, or with this share of near-black pixels, hides its subjects.
@@ -1003,6 +1011,7 @@ import json
 import math
 import os
 import re
+import shutil
 import struct
 import sys
 from array import array
@@ -1248,6 +1257,80 @@ def metrics(objects):
     if triangle_count == 0 or not all(math.isfinite(value) for value in low + high):
         raise RuntimeError('The scene has no valid mesh triangles.')
     return triangle_count, low, high
+
+
+# Roblox Studio refuses a mesh over this many triangles or longer than 2048 studs (about 573 m).
+ROBLOX_MESH_TRIANGLES = 20000
+ROBLOX_MAX_METERS = 573.0
+# Game engines take the geometry; cameras and lights stay in the blend file and the GLB.
+ENGINE_TYPES = {'MESH', 'EMPTY', 'ARMATURE'}
+
+
+def heavy_meshes(objects, limit):
+    """Names and triangle counts of the objects whose own mesh is over the limit."""
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    heavy = []
+    for obj in objects:
+        evaluated = obj.evaluated_get(depsgraph)
+        mesh = evaluated.to_mesh()
+        try:
+            mesh.calc_loop_triangles()
+            if len(mesh.loop_triangles) > limit:
+                heavy.append((obj.name, len(mesh.loop_triangles)))
+        finally:
+            evaluated.to_mesh_clear()
+    return heavy
+
+
+def export_engine_files(staging, objects, size_meters):
+    """
+    Writes a copy of the result for Roblox, Unity, and Godot with each engine's axes and scale,
+    and IMPORT.md, which says how to bring each one in and what the engine may refuse.
+    """
+    for engine in ('roblox', 'unity', 'godot'):
+        (staging / engine).mkdir(exist_ok=True)
+    # Roblox and Unity read Y as up and -Z as forward; baking the axes in keeps the model upright
+    # without a 90 degree fix-up rotation on its root.
+    for engine in ('roblox', 'unity'):
+        if 'FINISHED' not in bpy.ops.export_scene.fbx(
+            filepath=str(staging / engine / 'model.fbx'), use_selection=False, object_types=ENGINE_TYPES,
+            apply_scale_options='FBX_SCALE_UNITS', axis_forward='-Z', axis_up='Y', bake_space_transform=True,
+            use_mesh_modifiers=True, use_mesh_modifiers_render=False, mesh_smooth_type='FACE',
+        ):
+            raise RuntimeError(f'Blender could not export the {engine.title()} FBX.')
+    # Godot 4 imports glTF natively and keeps its materials best, so it gets the GLB as is.
+    shutil.copyfile(staging / 'asset.glb', staging / 'godot' / 'model.glb')
+
+    warnings = []
+    heavy = heavy_meshes(objects, ROBLOX_MESH_TRIANGLES)
+    if heavy:
+        listed = ', '.join(f'{name} ({count:,})' for name, count in heavy[:5])
+        warnings.append(
+            f'Roblox takes at most {ROBLOX_MESH_TRIANGLES:,} triangles per mesh. Over the limit: {listed}. '
+            'Ask Triduo to split or simplify these, or build for "Roblox & mobile games".'
+        )
+    if max(size_meters) > ROBLOX_MAX_METERS:
+        warnings.append('The model is longer than 2048 studs, the largest part Roblox allows. Scale it down in the 3D Importer.')
+    lines = [
+        '# Using this model in a game engine', '',
+        'Each folder holds a copy set up for one engine. The model is in meters, with Y up.', '',
+        '## Roblox', '',
+        '1. In Roblox Studio, open **Home > Import 3D** and choose `roblox/model.fbx`.',
+        '2. In the importer, set **File Dimensions** to **Meters**, then select **Import**.',
+        '3. Find the model in the Workspace and anchor it if it should not fall.', '',
+        *[f'> {warning}' for warning in warnings], *([''] if warnings else []),
+        '## Unity', '',
+        '1. Drag `unity/model.fbx` into the **Assets** window.',
+        '2. It arrives upright at real-world size (1 unit = 1 meter). Drag it into the scene.',
+        '3. Materials come in as simple colors; replace them with your own where needed.', '',
+        '## Godot', '',
+        '1. Copy `godot/model.glb` into your Godot 4 project folder.',
+        '2. Godot imports it on its own. Drag it into a scene, or double-click it to change the import settings.', '',
+        '## Blender', '',
+        'Open `asset.blend` to change the model itself. `asset.glb` and `asset.fbx` are general copies for other tools.', '',
+    ]
+    (staging / 'IMPORT.md').write_text('\n'.join(lines), encoding='utf-8')
+    return warnings
 
 
 def parent_depth(obj):
@@ -1672,6 +1755,9 @@ def main():
     if exported_triangles != triangles:
         print(f'TRIDUO_EXPORT_NOTE=The GLB holds {exported_triangles} triangles; the scene evaluated to {triangles}.', flush=True)
         metadata['triangle_count'] = exported_triangles
+    engine_warnings = export_engine_files(staging, objects, metadata['dimensions_meters'])
+    if engine_warnings:
+        metadata['engine_warnings'] = engine_warnings
     print('TRIDUO_BLENDER_BLOCK=preview', flush=True)
     if scene_mode:
         metadata.update(render_scene_previews(staging, objects, low, high))
@@ -1699,6 +1785,7 @@ enum BuildKind {
     Rust,
     DotNet,
     Python,
+    Docker,
 }
 
 impl BuildKind {
@@ -1712,6 +1799,8 @@ impl BuildKind {
             Self::Rust => extension == "rs",
             Self::DotNet => matches!(extension, "cs" | "csproj" | "resx"),
             Self::Python => extension == "py",
+            // The image build proves the Dockerfile, which has no extension; the code it copies has its own checks.
+            Self::Docker => false,
         }
     }
 }
@@ -2031,6 +2120,28 @@ fn python_tests_dir(dir: &Path) -> Option<PathBuf> {
 
 const SKIPPED_DIRS: [&str; 7] = ["node_modules", "target", "__pycache__", "dist", "build", "venv", "env"];
 
+/// The Docker command line tool: on PATH, or where Docker Desktop installs it on Windows.
+fn docker_executable() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "docker.exe" } else { "docker" };
+    let on_path = env::var_os("PATH")
+        .map(|path| env::split_paths(&path).map(|dir| dir.join(name)).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let desktop = env::var_os("ProgramFiles")
+        .map(|dir| PathBuf::from(dir).join(r"Docker\Docker\resources\bin").join(name));
+    on_path.into_iter().chain(desktop).find(|path| path.is_file())
+}
+
+/// Docker, when its engine is running. A project with a Dockerfile is still checked without it, only not its image.
+fn running_docker(cancellation: &RunCancellation) -> Option<PathBuf> {
+    let docker = docker_executable()?;
+    let mut probe = Command::new(&docker);
+    probe.args(["info", "--format", "{{.ServerVersion}}"]);
+    run_child_command_timed(&mut probe, None, cancellation, Some(Duration::from_secs(20)))
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|_| docker)
+}
+
 fn verify_workspace_build(
     base: &Path,
     files: &[&GeneratedFile],
@@ -2052,6 +2163,8 @@ fn verify_workspace_build(
         }
     }
     let changed: BTreeSet<PathBuf> = files.iter().map(|file| base.join(&file.path)).collect();
+    // Looked up once, at the first Dockerfile, so projects without one never wait on Docker.
+    let mut docker: Option<Option<PathBuf>> = None;
     for dir in directories {
         let exists =
             |name: &str| safe_join_under_base(&dir, name).is_some_and(|path| path.is_file());
@@ -2166,6 +2279,19 @@ fn verify_workspace_build(
             let tool = if pytest { "pytest" } else { "Python unittest" };
             verify(cmd, tool, BuildKind::Python, TEST_TIMEOUT)?;
             checks.tests.push(format!("{tool} in {}", dir.display()));
+        }
+        // The image is built only to prove the Dockerfile works, then removed so checks do not pile up images.
+        if exists("Dockerfile") {
+            if let Some(docker) = docker.get_or_insert_with(|| running_docker(cancellation)).clone() {
+                let tag = format!("triduo-check-{}", std::process::id());
+                let mut cmd = Command::new(&docker);
+                cmd.args(["build", "--quiet", "--tag", &tag, "."]);
+                let built = verify(cmd, "docker build", BuildKind::Docker, BUILD_TIMEOUT);
+                let mut remove = Command::new(&docker);
+                remove.args(["image", "rm", "--force", &tag]);
+                let _ = run_child_command_timed(&mut remove, None, &RunCancellation::default(), Some(Duration::from_secs(60)));
+                built?;
+            }
         }
     }
     Ok(checks)
@@ -3173,7 +3299,6 @@ async fn auto_deploy_outputs(
     workspace_dir: Option<String>,
     applied_files: Option<HashMap<String, String>>,
     visual_revision: Option<bool>,
-    open_tools: Option<bool>,
     purpose: Option<String>,
 ) -> Result<DeployResult, String> {
     let purpose = Purpose::parse(purpose.as_deref());
@@ -3197,33 +3322,20 @@ async fn auto_deploy_outputs(
             purpose,
             &cancellation,
         );
-        if result.success && !cancellation.is_canceled() && open_tools.unwrap_or(true) {
-            open_workspace_tools(&base, result.asset_meta.is_some());
-        }
         Ok(result)
     })
     .await
     .map_err(|err| format!("Deployment task failed: {err}"))?
 }
 
-fn open_workspace_tools(base: &Path, blender: bool) {
-    if blender {
-        if let (Some(exe), Some(asset)) = (
-            find_blender_executable(),
-            safe_join_under_base(base, "asset.blend"),
-        ) {
-            let _ = Command::new(exe).arg(asset).spawn();
-        }
-    }
-    let _ = hidden(vscode_command().current_dir(base).arg(".")).spawn();
-}
-
+/// Opens a 3D result's asset.blend in Blender.
 #[tauri::command]
-fn open_deployed_workspace(workspace_dir: String, blender: bool) -> Result<(), String> {
-    if let Some(base) = workspace_root(Some(&workspace_dir))? {
-        open_workspace_tools(&base, blender);
-    }
-    Ok(())
+fn open_in_blender(folder_path: String) -> Result<(), String> {
+    let exe = find_blender_executable().ok_or("Blender is not installed.")?;
+    let asset = safe_join_under_base(Path::new(&folder_path), "asset.blend")
+        .filter(|path| path.is_file())
+        .ok_or("This result has no asset.blend.")?;
+    Command::new(exe).arg(asset).spawn().map(|_| ()).map_err(|err| format!("Cannot open Blender: {err}"))
 }
 
 // These provider messages originate in the existing CLI modules. Keep their
@@ -3381,23 +3493,10 @@ fn open_in_editor(editor: String, folder_path: String) -> Result<(), String> {
 
 /// Commits the workspace and pushes it to a private GitHub repository. Returns its web address.
 #[tauri::command]
-async fn publish_to_github(folder_path: String, name_hint: String) -> Result<String, String> {
-    tokio::task::spawn_blocking(move || workspace_tools::publish_to_github(Path::new(&folder_path), &name_hint))
+async fn publish_to_github(folder_path: String, name_hint: String, message: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || workspace_tools::publish_to_github(Path::new(&folder_path), &name_hint, &message))
         .await
         .map_err(|err| format!("The GitHub push stopped: {err}"))?
-}
-
-fn vscode_command() -> Command {
-    #[cfg(windows)]
-    {
-        let mut command = Command::new("cmd.exe");
-        command.args(["/D", "/C", "code"]);
-        command
-    }
-    #[cfg(not(windows))]
-    {
-        Command::new("code")
-    }
 }
 
 #[tauri::command]
@@ -3494,6 +3593,37 @@ fn load_run_record(app: tauri::AppHandle, id: String) -> Result<Value, String> {
     let path = history_file(&history_dir(&app)?, &id)?;
     serde_json::from_slice(&fs::read(&path).map_err(|err| format!("Cannot open the run: {err}"))?)
         .map_err(|err| format!("The saved run is damaged: {err}"))
+}
+
+/// What a run that Triduo closed in the middle of says when it is opened again.
+const INTERRUPTED_STATUS: &str = "Triduo closed before this run finished. The files it wrote so far are kept; send the request again to continue.";
+
+/// Marks runs saved as still running as stopped. Called at startup, when no run can be active,
+/// so a run cut off by a crash or a closed window no longer looks busy in the library.
+fn mark_interrupted_runs(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else { return 0 };
+    let mut marked = 0;
+    for path in entries.flatten().map(|entry| entry.path()) {
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let Some(mut record) = fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else {
+            continue;
+        };
+        if record["outcome"] != "running" {
+            continue;
+        }
+        record["outcome"] = "stopped".into();
+        record["stage"] = "error".into();
+        record["status"] = INTERRUPTED_STATUS.into();
+        record["error"] = serde_json::json!({ "summary": INTERRUPTED_STATUS });
+        if let Ok(json) = serde_json::to_vec(&record) {
+            if fs::write(&path, json).is_ok() {
+                marked += 1;
+            }
+        }
+    }
+    marked
 }
 
 /// Removes a run from the library. Its project folder stays on disk.
@@ -3946,6 +4076,47 @@ fn vision_reply(
     }
 }
 
+/// Renders the Figma frame the request links to and has the agent describe it as a build spec:
+/// layout, colors, type, and every visible text, so workers who cannot see the image match it.
+#[tauri::command]
+async fn read_figma_design(
+    app: tauri::AppHandle,
+    run_id: String,
+    agent: String,
+    request: String,
+    token: String,
+    model_settings: Option<ModelSettings>,
+) -> Result<String, String> {
+    let settings = model_settings.unwrap_or_default();
+    let cancellation = app.state::<ActiveRuns>().cancellation(&run_id)?;
+    tokio::task::spawn_blocking(move || {
+        let link = figma::find_link(&request).ok_or("The request has no Figma design link.")?;
+        let token = token.trim();
+        if token.is_empty() || !token.chars().all(|ch| ch.is_ascii_graphic()) {
+            return Err("Add a Figma access token to read the design.".into());
+        }
+        let image = figma::frame_png(&link, token, &cancellation)?;
+        cancellation.check()?;
+        let dir = app.path().app_local_data_dir().map_err(|err| err.to_string())?.join("figma");
+        fs::create_dir_all(&dir).map_err(|err| format!("Cannot save the Figma frame: {err}"))?;
+        let path = dir.join(format!("{}.png", link.key));
+        fs::write(&path, &image).map_err(|err| format!("Cannot save the Figma frame: {err}"))?;
+        let prompt = format!(
+            "The attached image is the Figma design for this request:\n{request}\n\n\
+             Describe it as a build spec that a developer who cannot see the image can match closely. Cover, in this order: \
+             the overall layout and sections from top to bottom with approximate sizes and spacing in pixels; \
+             the colors as hex values (background, text, accents, borders); the fonts, sizes, and weights; \
+             every visible text, quoted exactly; buttons, inputs, icons, and images and where they sit; \
+             and how the layout should adapt on a narrow phone screen. Reply with the spec only."
+        );
+        let spec = vision_reply(&app, &agent, &prompt, &path, &image, &settings, &cancellation)?;
+        cancellation.check()?;
+        Ok(spec)
+    })
+    .await
+    .map_err(|err| format!("Reading the Figma design stopped: {err}"))?
+}
+
 /// Opens the workspace's web page in a headless browser and asks the agent to
 /// review the screenshot and console. Returns the agent's raw reply.
 #[tauri::command]
@@ -4175,6 +4346,12 @@ pub fn run() {
         .manage(ClaudeLogin::default())
         .manage(DeploymentLock::default())
         .manage(ActiveRuns::default())
+        .setup(|app| {
+            if let Ok(dir) = history_dir(app.handle()) {
+                mark_interrupted_runs(&dir);
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             load_examples,
             save_examples,
@@ -4189,10 +4366,11 @@ pub fn run() {
             critique_3d_render,
             apply_script_edits,
             review_web_ui,
+            read_figma_design,
             save_benchmark_report,
             list_benchmark_reports,
             open_benchmark_folder,
-            open_deployed_workspace,
+            open_in_blender,
             setup_cli_agent,
             cancel_claude_sign_in,
             execute_cli_step,
@@ -4239,6 +4417,27 @@ mod script_edit_tests {
         let error = apply_script_edits(sources(), reply.into()).err().unwrap();
         assert!(error.contains("scripts/house.py: SEARCH did not match"), "{error}");
         assert!(error.contains("scripts/tower.py is not one of the reviewed scripts"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod interrupted_run_tests {
+    use super::mark_interrupted_runs;
+    use serde_json::{json, Value};
+    use std::fs;
+
+    #[test]
+    fn marks_only_runs_left_running_as_stopped() {
+        let dir = std::env::temp_dir().join(format!("triduo-interrupted-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.json"), json!({ "id": "a", "outcome": "running", "stage": "coding" }).to_string()).unwrap();
+        fs::write(dir.join("b.json"), json!({ "id": "b", "outcome": "done", "stage": "done" }).to_string()).unwrap();
+        assert_eq!(mark_interrupted_runs(&dir), 1);
+        let read = |name: &str| serde_json::from_slice::<Value>(&fs::read(dir.join(name)).unwrap()).unwrap();
+        assert_eq!(read("a.json")["outcome"], "stopped");
+        assert_eq!(read("a.json")["stage"], "error");
+        assert_eq!(read("b.json")["outcome"], "done");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
 
@@ -4539,6 +4738,20 @@ mod tests {
         let checks = verify_workspace_build(&dir.0, &[&file], &RunCancellation::default())
             .unwrap_or_else(|failure| panic!("{}", failure.check.log));
         assert_eq!(checks.tests.len(), 1);
+    }
+
+    // Without a running Docker engine the Dockerfile check is skipped; with one, the image must build.
+    #[test]
+    fn dockerfiles_build_only_when_docker_runs() {
+        let dir = workspace();
+        fs::write(dir.0.join("hello.txt"), "hello").unwrap();
+        let dockerfile = "FROM scratch\nCOPY hello.txt /hello.txt\n";
+        fs::write(dir.0.join("Dockerfile"), dockerfile).unwrap();
+        let file = GeneratedFile { path: "Dockerfile".into(), contents: dockerfile.into(), language: "dockerfile".into(), owner: 0 };
+        let checks = verify_workspace_build(&dir.0, &[&file], &RunCancellation::default())
+            .unwrap_or_else(|failure| panic!("{}", failure.check.log));
+        let docker_checked = checks.passed.iter().any(|(_, kind)| matches!(kind, BuildKind::Docker));
+        assert_eq!(docker_checked, running_docker(&RunCancellation::default()).is_some());
     }
 
     #[test]

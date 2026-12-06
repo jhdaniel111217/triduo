@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { join } from "@tauri-apps/api/path";
@@ -71,6 +72,8 @@ interface AssetMeta {
   shared_copies?: number;
   dimensions_meters: [number, number, number];
   mesh_count: number;
+  /** What a game engine may refuse in its copy, such as a Roblox mesh over the triangle limit. */
+  engine_warnings?: string[];
 }
 
 /** A code editor installed on this computer. */
@@ -328,6 +331,9 @@ const AGENT_LABELS: Record<AgentType, string> = {
 const ALL_AGENTS: AgentType[] = ["gemini", "chatgpt", "claude"];
 const PROVIDER_SETTINGS_KEY = "triduo.provider-settings";
 const SIDEBAR_KEY = "triduo.sidebar-open";
+const FIGMA_TOKEN_KEY = "triduo.figma-token";
+/** A Figma design link; the run reads its frame and builds to it. */
+const FIGMA_LINK = /figma\.com\/(?:design|file|proto)\/[A-Za-z0-9]+/i;
 
 /** One run in the library, as the sidebar lists it. */
 interface RunSummary {
@@ -429,7 +435,7 @@ const PURPOSES: Record<Purpose, { label: string; description: string; asset: num
   },
   game: {
     label: "PC & console games",
-    description: "Balanced detail for Unity, Unreal, and other game engines.",
+    description: "Balanced detail for Unity, Godot, and other game engines.",
     asset: 25_000,
     scene: 2_000_000,
     guidance: "The user builds for PC and console games: real-time friendly detail, clean silhouettes, and materials that export well.",
@@ -666,6 +672,28 @@ const WEB_REVIEW_RULE = `${WEB_REVIEW_CHECKS} Otherwise, return only corrected f
 /** The last round only judges the corrected page, so every correction is checked once more. */
 const WEB_FINAL_RULE = `${WEB_REVIEW_CHECKS} This is the final check of a page that was already corrected, so do not write code. ` +
   "Otherwise reply with ONE line that starts with CHANGES: and names the remaining problems in one sentence.";
+
+/** Where users report problems: the public releases repository, so no Triduo server is needed. */
+const ISSUES_URL = "https://github.com/jhdaniel111217/triduo-releases/issues/new";
+
+/**
+ * Opens a GitHub issue form filled with the error, for the user to read and submit themselves.
+ * The user's home folder is replaced with ~ so the report does not carry their account name.
+ */
+async function reportProblem(notice: Notice, request: string) {
+  const version = await getVersion().catch(() => "unknown");
+  const hide = (text: string) => text.replace(/[A-Za-z]:\\Users\\[^\\\s"']+/gi, "~").replace(/\/(?:Users|home)\/[^/\s"']+/g, "~");
+  const detail = hide(notice.detail ?? "").slice(-4000);
+  const body = [
+    `**Triduo version:** ${version}`,
+    `**System:** ${navigator.userAgent.match(/Windows NT [\d.]+|Mac OS X [\d_]+|Linux/)?.[0] ?? "unknown"}`,
+    "", "**What I asked for:**", hide(request).slice(0, 600) || "(not recorded)",
+    "", "**What happened:**", hide(notice.summary),
+    ...(detail ? ["", "<details><summary>Technical details</summary>", "", "```", detail, "```", "</details>"] : []),
+  ].join("\n");
+  const url = `${ISSUES_URL}?${new URLSearchParams({ title: hide(notice.summary).slice(0, 120), body })}`;
+  await openUrl(url);
+}
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -936,6 +964,7 @@ function App() {
   const [outputDir, setOutputDir] = useState("");
   const [editors, setEditors] = useState<Editor[]>([]);
   const [pushing, setPushing] = useState(false);
+  const [githubNote, setGithubNote] = useState<{ text: string; url?: string; failed?: boolean } | null>(null);
   const [deployErrorLog, setDeployErrorLog] = useState<Notice | null>(null);
   const [reviewWarnings, setReviewWarnings] = useState<Notice[]>([]);
   const [isRunning, setIsRunning] = useState(false);
@@ -998,6 +1027,23 @@ function App() {
   const crossReview = speed === "quality" && participants.length >= 2;
   const hasStarted = isRunning || totalSeconds !== null;
   const isHome = !hasStarted && currentRunId === null;
+  const [figmaToken, setFigmaToken] = useState(() => {
+    try { return localStorage.getItem(FIGMA_TOKEN_KEY) ?? ""; } catch { return ""; }
+  });
+  const [figmaDraft, setFigmaDraft] = useState("");
+  const needsFigmaToken = FIGMA_LINK.test(mission) && !figmaToken;
+
+  function saveFigmaToken() {
+    const token = figmaDraft.trim();
+    if (!token) return;
+    try { localStorage.setItem(FIGMA_TOKEN_KEY, token); } catch {
+      // Keep it for this window.
+    }
+    setFigmaToken(token);
+    setFigmaDraft("");
+  }
+  /** The lead agent plans every run, so a new user connects it before anything else. */
+  const needsLeadAccount = !cliReady[commander] && !(commander === "gemini" && geminiStartup === "checking");
   const teamSummary = [commander, ...otherWorkers.filter((agent) => agent !== commander)]
     .map((agent) => PROVIDER_NAMES[agent]).join(" + ");
 
@@ -1517,23 +1563,39 @@ function App() {
     try {
       await invoke("open_in_editor", { editor: editor.id, folderPath: outputDir });
     } catch (error) {
-      setStatus(errorMessage(error));
+      setGithubNote({ text: errorMessage(error), failed: true });
     }
   }
 
+  async function handleOpenInBlender() {
+    try {
+      await invoke("open_in_blender", { folderPath: outputDir });
+    } catch (error) {
+      setGithubNote({ text: errorMessage(error), failed: true });
+    }
+  }
+
+  // The push reports on the results card, so the run's own status and history stay as they were.
   async function handlePushToGithub() {
     setPushing(true);
-    setStatus("GitHub · Pushing the project to a private repository…");
+    setGithubNote(null);
     try {
-      const url = await invoke<string>("publish_to_github", { folderPath: outputDir, nameHint: turns[0]?.text ?? "" });
-      setStatus(`GitHub · Pushed to ${url}`);
+      const url = await invoke<string>("publish_to_github", {
+        folderPath: outputDir,
+        nameHint: turns[0]?.text ?? "",
+        message: turns[turns.length - 1]?.text ?? "",
+      });
+      setGithubNote({ text: "Pushed to GitHub", url });
       void openUrl(url).catch(() => {});
     } catch (error) {
-      setStatus(`GitHub · ${errorMessage(error)}`);
+      setGithubNote({ text: errorMessage(error), failed: true });
     } finally {
       setPushing(false);
     }
   }
+
+  // A new result starts without the previous one's push note.
+  useEffect(() => setGithubNote(null), [outputDir]);
 
   // The editors offered next to Open Folder.
   useEffect(() => {
@@ -1683,7 +1745,6 @@ function App() {
       workspaceDir: context.workspaceDir,
       appliedFiles: context.appliedFiles,
       visualRevision,
-      openTools: false,
       purpose: context.purpose,
     });
   }
@@ -1951,11 +2012,6 @@ function App() {
           }
         }
         if (operation.stopped) return;
-        if (!context.quiet) {
-          void invoke("open_deployed_workspace", {
-            workspaceDir: result.output_dir, blender: result.asset_meta !== null,
-          }).catch(() => {});
-        }
         report.outcome = "done";
         setStepStage("done");
         setStatus(summary);
@@ -2076,6 +2132,15 @@ function App() {
       setStatus("Select at least one agent to implement the task.");
       return;
     }
+    // Without the lead agent the run would fail at planning; connect it first and keep the request.
+    if (needsLeadAccount) {
+      await handleSetupCli(commander);
+      return;
+    }
+    if (needsFigmaToken) {
+      setStatus("Add a Figma access token above so Triduo can read the linked design.");
+      return;
+    }
     if (!skipSetupCheck && !await setupReady(prerequisitesFor(goal), () => void handleStartCommand(true))) return;
     const drafts = draftExamples;
     setDraftExamples([]);
@@ -2132,8 +2197,19 @@ function App() {
           saved = saved.filter(({ id }) => !agreed.some((item) => item.id === id));
         }
       }
+      // A linked Figma frame becomes a written spec in the mission, so every worker and reviewer builds to it.
+      if (FIGMA_LINK.test(goal) && !context.mission.includes("[Figma Design]")) {
+        setStatus(`Plan · ${AGENT_LABELS[commander]} is reading the Figma design…`);
+        const spec = await invoke<string>("read_figma_design", {
+          runId: operation.id, agent: commander, request: goal, token: figmaToken,
+          modelSettings: settingsFor(operation, commander, "low"),
+        });
+        if (operation.stopped) return report;
+        context.mission = `${goal}\n\n[Figma Design]\n${spec.trim()}`;
+        setStatus(`Plan · ${AGENT_LABELS[commander]} is preparing the task…`);
+      }
       const savedNote = examplesNote([...saved, ...drafts]);
-      const brief = savedNote ? `${goal}\n\n${savedNote}` : goal;
+      const brief = savedNote ? `${context.mission}\n\n${savedNote}` : context.mission;
       const instructions = [
         "You are the architecture commander. Choose a direct implementation for a simple task or delegate a multi-file or mixed-stack task.",
 
@@ -2154,6 +2230,9 @@ function App() {
           "For such a page, tell every worker that writes browser JavaScript to use classic <script src> tags loaded in dependency order, no type=\"module\", no import or export, and no fetch of local files, " +
           "and to share code through one global object such as window.App. Tests load those scripts with require(): each script ends with " +
           "if (typeof module === \"object\" && module.exports) module.exports = { ... }; and package.json has no \"type\": \"module\". Triduo sends a page that uses module scripts back for repair.",
+        "When the request mentions Docker, containers, or deploying a server or backend, have the owning worker add a Dockerfile and a .dockerignore at the project root " +
+          "that build and run the app with a small official base image, copy the dependency manifest before the source so installs are cached, and EXPOSE the port the app listens on. " +
+          "When Docker is running on the user's computer, Triduo builds the image and sends a failed build back for repair.",
         ...purposeRules(purpose),
         "Triduo treats Blender output that defines a camera as a cinematic scene: it keeps its layout up to the purpose's scene limit, and previews through that camera with the scene lighting. " +
           "Output without a camera is a single asset: Triduo centers it on the floor and reduces it to the purpose's asset limit. For an environment or shot, assign one worker to create the camera.",
@@ -2417,14 +2496,24 @@ function App() {
       void handleStartCommand();
       return;
     }
+    if (sendChange(text)) setMission("");
+  }
+
+  /** Sends a follow-up change to the worker it concerns, as a new turn of the thread. */
+  function sendChange(text: string) {
     const task = taskForMessage(text);
-    if (!text || !task || activeOperation.current || connectingAgent || exampleBusy) return;
+    if (!text || !task || activeOperation.current || connectingAgent || exampleBusy) return false;
     setTurns((previous) => [
       ...previous.map((turn, index) => index === previous.length - 1 ? { ...turn, summary: status } : turn),
       { text },
     ]);
-    setMission("");
     void handleSendFeedback(task.id, text);
+    return true;
+  }
+
+  /** Takes back one earlier change while keeping every change made before and after it. */
+  function undoChange(change: string) {
+    sendChange(`Undo the earlier change "${change}" and keep every other change.`);
   }
 
   const composer = (
@@ -2946,6 +3035,30 @@ function App() {
             <div className="home-hero">
               <h1>What do you want to build?</h1>
               <p>Describe an app, a web page, or a 3D model. Your AI team plans it, builds it, and checks the result.</p>
+              {needsLeadAccount && (
+                <div className="home-connect">
+                  <span>{commander === "gemini"
+                    ? "First, connect Gemini. It is free with a Google account."
+                    : `First, connect ${PROVIDER_NAMES[commander]}, the agent that leads your team.`}</span>
+                  <button type="button" className="btn btn-primary" disabled={connectingAgent !== null}
+                    onClick={() => void handleSetupCli(commander)}>
+                    {connectingAgent === commander ? "Connecting…" : `Connect ${PROVIDER_NAMES[commander]}`}
+                  </button>
+                </div>
+              )}
+              {needsFigmaToken && (
+                <form className="home-connect" onSubmit={(event) => { event.preventDefault(); saveFigmaToken(); }}>
+                  <span>
+                    To read the Figma design, paste a personal access token from Figma{" "}
+                    <button type="button" className="result-link" onClick={() => void openUrl("https://www.figma.com/settings").catch(() => {})}>
+                      Settings › Security
+                    </button>.
+                  </span>
+                  <input type="password" className="figma-token" aria-label="Figma access token" placeholder="figd_…"
+                    value={figmaDraft} onChange={(event) => setFigmaDraft(event.target.value)} />
+                  <button type="submit" className="btn btn-primary" disabled={!figmaDraft.trim()}>Save</button>
+                </form>
+              )}
               {composer}
               <div className="home-examples">
                 {EXAMPLE_PROMPTS.map(({ label, prompt }) => (
@@ -2960,6 +3073,9 @@ function App() {
                   {turns.map((turn, index) => (
                     <div key={index} className="thread-turn">
                       <div className="user-bubble">{turn.text}</div>
+                      {index > 0 && canRefine && !turn.text.startsWith("Undo the earlier change") && (
+                        <button type="button" className="turn-undo" onClick={() => undoChange(turn.text)}>Undo this change</button>
+                      )}
                       {index < turns.length - 1 && turn.summary && <p className="turn-summary">{turn.summary}</p>}
                     </div>
                   ))}
@@ -3031,10 +3147,17 @@ function App() {
                             {assetMeta.decimated && " · Simplified to fit this use"}
                           </p>
                         )}
+                        {assetMeta?.engine_warnings?.map((warning) => (
+                          <p key={warning} className="result-note failed">{warning}</p>
+                        ))}
                       </div>
                       {outputDir && (
                         <div className="result-actions">
-                          {editors.map((editor) => (
+                          {assetMeta ? (
+                            <button type="button" className="btn" onClick={() => void handleOpenInBlender()}>
+                              Open in Blender
+                            </button>
+                          ) : editors.map((editor) => (
                             <button key={editor.id} type="button" className="btn" onClick={() => void handleOpenInEditor(editor)}>
                               Open in {editor.label}
                             </button>
@@ -3064,6 +3187,19 @@ function App() {
                       </ul>
                     )}
                     {outputDir && <p className="result-path" title={outputDir}>{outputDir}</p>}
+                    {githubNote && (
+                      <p className={githubNote.failed ? "result-note failed" : "result-note"} role="status">
+                        {githubNote.text}
+                        {githubNote.url && (
+                          <>
+                            {" · "}
+                            <button type="button" className="result-link" onClick={() => void openUrl(githubNote.url!).catch(() => {})}>
+                              {githubNote.url.replace(/^https:\/\//, "")}
+                            </button>
+                          </>
+                        )}
+                      </p>
+                    )}
                     {reviewWarnings.map((warning, index) => (
                       <div className="result-warning" role="status" key={`${index}-${warning.summary}`}>
                         {warning.summary}
@@ -3085,6 +3221,10 @@ function App() {
                             <pre className="code-viewer">{deployErrorLog.detail}</pre>
                           </details>
                         )}
+                        <button type="button" className="result-link result-report"
+                          onClick={() => void reportProblem(deployErrorLog, turns[0]?.text ?? "").catch((error) => setStatus(errorMessage(error)))}>
+                          Report this problem
+                        </button>
                       </div>
                     )}
                   </section>

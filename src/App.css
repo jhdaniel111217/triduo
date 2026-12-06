@@ -468,6 +468,27 @@ body {
   flex-shrink: 0;
 }
 
+.result-note {
+  color: var(--text-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.result-note.failed {
+  color: #fbbf24;
+}
+
+.result-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-primary);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
 .result-actions {
   display: flex;
   flex-wrap: wrap;
@@ -545,6 +566,14 @@ body {
 .result-error {
   background: rgba(244, 63, 94, 0.1);
   color: #fda4af;
+}
+
+.result-error .result-report {
+  display: block;
+  margin-top: 4px;
+  color: inherit;
+  font-size: 11.5px;
+  text-align: left;
 }
 
 .result-error .code-viewer {
@@ -1027,6 +1056,28 @@ body {
   font-size: 13.5px;
 }
 
+.figma-token {
+  width: 180px;
+  padding: 6px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+}
+
+.home-connect {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
 .home-hero .feedback-bar,
 .home-hero .mission-box {
   margin-left: 0;
@@ -1360,6 +1411,30 @@ body {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   user-select: text;
+}
+
+/* Shown only while the pointer is over its message, so the thread stays clean. */
+.turn-undo {
+  align-self: flex-end;
+  margin-top: -4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+
+.thread-turn:hover .turn-undo,
+.turn-undo:focus-visible {
+  opacity: 1;
+}
+
+.turn-undo:hover {
+  color: var(--text-primary);
+  text-decoration: underline;
 }
 
 .turn-summary {

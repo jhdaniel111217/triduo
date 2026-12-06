@@ -136,25 +136,49 @@ fn open_github_sign_in(gh: Option<&Path>) -> Result<(), String> {
 #[cfg(windows)]
 const CREATE_NEW_CONSOLE: u32 = 0x00000010;
 
-/// A GitHub repository name from the run's title, or the folder's name when the title has none.
+/// Words that start a request but say nothing about the project, such as "Build a".
+const FILLER_WORDS: [&str; 9] = ["build", "make", "create", "write", "generate", "design", "a", "an", "the"];
+
+/// A short GitHub repository name from the request's first words: "Build a simple tip calculator
+/// web page: ..." becomes simple-tip-calculator-web-page. The folder's name serves when the request
+/// has no Latin words.
 fn repository_name(hint: &str, folder: &Path) -> String {
-    let slug = |text: &str| {
+    let words = |text: &str| -> Vec<String> {
+        text.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+            .filter(|word| !word.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect()
+    };
+    let shorten = |words: Vec<String>| {
         let mut name = String::new();
-        for ch in text.chars() {
-            if ch.is_ascii_alphanumeric() || ch == '.' || ch == '_' {
-                name.push(ch.to_ascii_lowercase());
-            } else if !name.ends_with('-') && !name.is_empty() {
+        let meaningful = words.iter().skip_while(|word| FILLER_WORDS.contains(&word.as_str()));
+        for word in meaningful.take(5) {
+            if !name.is_empty() && name.len() + 1 + word.len() > 40 {
+                break;
+            }
+            if !name.is_empty() {
                 name.push('-');
             }
+            name.push_str(&word.chars().take(40).collect::<String>());
         }
-        name.trim_matches(|ch| ch == '-' || ch == '.').chars().take(60).collect::<String>()
+        name
     };
-    let from_hint = slug(hint);
+    let from_hint = shorten(words(hint));
     if !from_hint.is_empty() {
-        return from_hint.trim_end_matches('-').to_string();
+        return from_hint;
     }
-    let from_folder = slug(&folder.file_name().unwrap_or_default().to_string_lossy());
+    let from_folder = shorten(words(&folder.file_name().unwrap_or_default().to_string_lossy()));
     if from_folder.is_empty() { "triduo-project".into() } else { from_folder }
+}
+
+/// A commit subject from the user's message: its first line, cut to 72 characters.
+fn commit_subject(message: &str) -> String {
+    let line = message.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("Update from Triduo");
+    if line.chars().count() <= 72 {
+        line.to_string()
+    } else {
+        format!("{}…", line.chars().take(71).collect::<String>().trim_end())
+    }
 }
 
 /// Files git would push that GitHub will refuse.
@@ -170,7 +194,8 @@ fn oversized_files(git: &Path, dir: &Path) -> Result<Vec<String>, String> {
 
 /// Commits the workspace and pushes it to GitHub, creating a private repository on the first push.
 /// Returns the repository's web address.
-pub fn publish_to_github(folder: &Path, name_hint: &str) -> Result<String, String> {
+/// The first commit is named after the request (name_hint); later ones after the latest message.
+pub fn publish_to_github(folder: &Path, name_hint: &str, message: &str) -> Result<String, String> {
     if !folder.is_dir() {
         return Err("The folder no longer exists.".into());
     }
@@ -215,8 +240,10 @@ pub fn publish_to_github(folder: &Path, name_hint: &str) -> Result<String, Strin
     }
     let staged = run(&git, &["diff", "--cached", "--quiet"], folder).is_err();
     if staged {
+        let first = run(&git, &["rev-parse", "--verify", "HEAD"], folder).is_err();
+        let subject = commit_subject(if first { name_hint } else { message });
         let mut args: Vec<&str> = identity.iter().flat_map(|setting| ["-c", setting.as_str()]).collect();
-        args.extend(["commit", "-m", "Update from Triduo"]);
+        args.extend(["commit", "-m", subject.as_str()]);
         run(&git, &args, folder)?;
     } else if run(&git, &["rev-parse", "--verify", "HEAD"], folder).is_err() {
         return Err("The folder has no files to push.".into());
@@ -251,8 +278,20 @@ mod tests {
     #[test]
     fn names_repositories_from_the_title_or_folder() {
         let folder = Path::new(r"C:\Projects\Buildacompleteperson_1796543380344");
+        assert_eq!(
+            repository_name("Build a simple tip calculator web page: enter the bill amount", folder),
+            "simple-tip-calculator-web-page"
+        );
         assert_eq!(repository_name("Personal finance app (WonFlow)!", folder), "personal-finance-app-wonflow");
         assert_eq!(repository_name("집 만들어줘", folder), "buildacompleteperson_1796543380344");
         assert_eq!(repository_name("", Path::new("")), "triduo-project");
+    }
+
+    #[test]
+    fn writes_commit_subjects_from_the_message() {
+        assert_eq!(commit_subject("\n  Add a 25% tip option\nand more"), "Add a 25% tip option");
+        assert_eq!(commit_subject(""), "Update from Triduo");
+        let long = "word ".repeat(30);
+        assert!(commit_subject(&long).ends_with('…') && commit_subject(&long).chars().count() <= 72);
     }
 }
