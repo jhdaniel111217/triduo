@@ -60,8 +60,13 @@ fs.writeFileSync(manifestPath, JSON.stringify({
   },
 }, null, 2));
 
+// The homepage links to releases/latest/download/Triduo_x64-setup.exe, which needs the same file name
+// in every release.
+const stablePath = path.join(bundleDir, `${config.productName}_x64-setup.exe`);
+fs.copyFileSync(installerPath, stablePath);
+
 console.log(`Uploading v${version} to ${repo}…`);
-execFileSync("gh", ["release", "create", `v${version}`, `"${installerPath}"`, `"${manifestPath}"`,
+execFileSync("gh", ["release", "create", `v${version}`, `"${installerPath}"`, `"${stablePath}"`, `"${manifestPath}"`,
   "--repo", repo, "--title", `"Triduo ${version}"`, "--notes", JSON.stringify(notes)], { stdio: "inherit", shell: true });
 console.log(`Released Triduo ${version}: https://github.com/${repo}/releases/tag/v${version}`);
 

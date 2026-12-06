@@ -1,0 +1,10 @@
+// Serves the Triduo homepage (triduo.dev) as static files on Cloudflare. Deploy from this folder: npx wrangler deploy
+{
+  "name": "triduo",
+  "compatibility_date": "2026-12-01",
+  "assets": { "directory": "." },
+  "routes": [
+    { "pattern": "triduo.dev", "custom_domain": true },
+    { "pattern": "www.triduo.dev", "custom_domain": true }
+  ]
+}
