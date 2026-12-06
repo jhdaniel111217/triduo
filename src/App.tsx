@@ -2115,6 +2115,10 @@ function App() {
         "For a 3D worker, request complete Blender Python code using import bpy. Coordinate units, placement, connection points, and scene ownership up front so workers can model independently whenever possible.",
         "Triduo installs dependencies, builds, and runs each project's standard test command (npm test, cargo test, pytest, or dotnet test), and sends failures back for repair. For software, have the owning worker include focused automated tests for the core behavior.",
         "Triduo opens a web page (an index.html, built first when package.json has a build script) in a browser and reviews a screenshot and the console. For a web project, have the owning worker include the page entry and its styling.",
+        "Users open a web page without a build step by double-clicking index.html, and browsers block ES modules and local fetches on file://. " +
+          "For such a page, tell every worker that writes browser JavaScript to use classic <script src> tags loaded in dependency order, no type=\"module\", no import or export, and no fetch of local files, " +
+          "and to share code through one global object such as window.App. Tests load those scripts with require(): each script ends with " +
+          "if (typeof module === \"object\" && module.exports) module.exports = { ... }; and package.json has no \"type\": \"module\". Triduo sends a page that uses module scripts back for repair.",
         ...purposeRules(purpose),
         "Triduo treats Blender output that defines a camera as a cinematic scene: it keeps its layout up to the purpose's scene limit, and previews through that camera with the scene lighting. " +
           "Output without a camera is a single asset: Triduo centers it on the floor and reduces it to the purpose's asset limit. For an environment or shot, assign one worker to create the camera.",

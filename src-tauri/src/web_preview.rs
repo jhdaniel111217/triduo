@@ -89,6 +89,23 @@ pub fn web_entry(base: &Path) -> Option<WebEntry> {
     dirs.iter().find_map(|dir| entry_in(dir))
 }
 
+/// The index.html of a page without a build step that loads its JavaScript as ES modules. Browsers
+/// block module scripts on file://, so such a page stays blank when the user opens it from disk, even
+/// though it works in Triduo's own preview server.
+pub fn module_script_page(base: &Path) -> Option<PathBuf> {
+    let entry = web_entry(base).filter(|entry| !entry.needs_build)?;
+    let page = entry.dir.join("index.html");
+    let html = fs::read_to_string(&page).ok()?.to_ascii_lowercase();
+    html.split("<script")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('>').map(|(attributes, _)| attributes))
+        .any(|attributes| {
+            let compact: String = attributes.chars().filter(|c| !c.is_whitespace()).collect();
+            ["type=\"module\"", "type='module'", "type=module"].iter().any(|form| compact.contains(form))
+        })
+        .then_some(page)
+}
+
 fn served_root(entry: &WebEntry, cancellation: &RunCancellation) -> Result<PathBuf, String> {
     if !entry.needs_build {
         return Ok(entry.dir.clone());
@@ -551,6 +568,21 @@ mod tests {
         let entry = web_entry(&base).unwrap();
         assert_eq!(entry.dir, base);
         assert!(!entry.needs_build);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn flags_module_scripts_only_on_pages_without_a_build() {
+        let base = env::temp_dir().join(format!("triduo-module-page-{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("index.html"), "<script src=\"app.js\"></script><script>var x = 1;</script>").unwrap();
+        assert!(module_script_page(&base).is_none());
+
+        fs::write(base.join("index.html"), "<script defer TYPE = 'module' src=\"./src/app.js\"></script>").unwrap();
+        assert_eq!(module_script_page(&base), Some(base.join("index.html")));
+
+        fs::write(base.join("package.json"), r#"{"scripts":{"build":"vite build"}}"#).unwrap();
+        assert!(module_script_page(&base).is_none());
         let _ = fs::remove_dir_all(base);
     }
 }

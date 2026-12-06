@@ -765,6 +765,13 @@ fn build_smart_workspace_context(dir: &Path, mission: &str) -> String {
     context
 }
 
+const MODULE_PAGE_ERROR: &str = "index.html loads its JavaScript with <script type=\"module\">. Browsers block module scripts \
+when index.html is opened straight from disk (file://), so users who double-click it see a blank page. This page has no build step. \
+Load every script as a classic <script src=\"...\"></script> in dependency order instead, remove import and export statements from \
+those scripts, and share code through one global object such as window.App. Keep all behavior the same. If tests load these scripts, \
+end each one with if (typeof module === \"object\" && module.exports) module.exports = { ... }; remove \"type\": \"module\" from \
+package.json, and load the scripts in the tests with require().";
+
 fn file_key(path: &str) -> String {
     if cfg!(windows) {
         path.to_lowercase()
@@ -3061,6 +3068,20 @@ fn deploy_to_workspace(
             );
         }
     };
+
+    // A page this run wrote must also work when the user double-clicks index.html.
+    if let Some(page) = web_preview::module_script_page(base) {
+        let key = |path: &Path| file_key(&path.to_string_lossy().replace('\\', "/"));
+        if let Some(file) = software_files.iter().find(|file| key(&base.join(&file.path)) == key(&page)) {
+            return result.failure(
+                "The page does not open from disk",
+                MODULE_PAGE_ERROR.into(),
+                Some(file.owner),
+                Some(file.path.clone()),
+                outputs,
+            );
+        }
+    }
 
     if !blender_files.is_empty() {
         let Some(exe) = find_blender_executable() else {
