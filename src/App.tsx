@@ -67,6 +67,8 @@ interface AssetMeta {
   decimated: boolean;
   /** The triangle count before Triduo reduced the geometry to the budget. */
   source_triangle_count?: number;
+  /** Objects in a heavy scene that reuse another object's mesh instead of storing their own. */
+  shared_copies?: number;
   dimensions_meters: [number, number, number];
   mesh_count: number;
 }
@@ -1869,6 +1871,9 @@ function App() {
           report.buildNotes.push(`Reduced to ${meta.triangle_count.toLocaleString("en-US")} triangles` +
             (meta.source_triangle_count ? ` from ${meta.source_triangle_count.toLocaleString("en-US")}` : ""));
         }
+        if (meta?.shared_copies) {
+          report.buildNotes.push(`${meta.shared_copies.toLocaleString("en-US")} repeated objects share one stored shape`);
+        }
         if (result.asset_meta && result.blender_sources.length) {
           try {
             summary = await critiqueAsset(context, tasks, result, operation, feedback);
@@ -2115,7 +2120,10 @@ function App() {
           "Output without a camera is a single asset: Triduo centers it on the floor and reduces it to the purpose's asset limit. For an environment or shot, assign one worker to create the camera.",
         "The triangle limit is shared by every Blender script in the run. Above it, Triduo decimates every mesh evenly, which blurs the hero subject along with the fill. " +
           "For a scene, aim for about half the purpose's scene limit in total: give each worker an explicit share in its prompt, spend most of it where the camera looks, " +
-          "and keep repeated fill such as trees, rocks, and grass low-poly or instanced from one low-poly source.",
+          "and keep repeated fill such as trees, rocks, and grass low-poly. " +
+          "Tell each worker that places repeated objects to build only 3 to 5 shape variants of each kind and place every copy as a linked duplicate of a variant, " +
+          "bpy.data.objects.new(name, variant_mesh) with its own location, rotation, and scale, never a copied or rebuilt mesh per copy. " +
+          "In a scene above 700,000 triangles Triduo keeps such copies sharing one mesh, so each variant is stored once.",
         "For a Blender scene, ask each worker for production-level detail in what the camera sees: facades with windows, frames, trims, and fixtures rather than plain boxes; " +
           "a filled background so the view does not end at a blank wall or empty space; procedural node materials with surface variation such as brick, tile, wood grain, wear, and grime instead of flat colors; " +
           "and set dressing that tells the mission's story. Spend detail where the camera looks and keep distant fill simple but not blank. " +

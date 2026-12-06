@@ -156,6 +156,9 @@ pub struct AssetMeta {
     /// The triangle count before decimation, when the geometry had to be reduced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_triangle_count: Option<u64>,
+    /// Objects in a heavy scene that reuse another object's mesh instead of storing their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_copies: Option<u64>,
     pub dimensions_meters: [f64; 3],
     pub mesh_count: u64,
     /// How the hero tile of a scene preview was rendered: "eevee" or "workbench".
@@ -987,7 +990,8 @@ fn merge_output_files(
     Ok(outputs)
 }
 
-const BLENDER_BUILD_SCRIPT: &str = r#"import json
+const BLENDER_BUILD_SCRIPT: &str = r#"import hashlib
+import json
 import math
 import os
 import re
@@ -1005,6 +1009,9 @@ from mathutils import Matrix, Vector
 ASSET_BUDGET = int(os.environ.get('TRIDUO_ASSET_BUDGET', '25000'))
 SCENE_BUDGET = int(os.environ.get('TRIDUO_SCENE_BUDGET', '2000000'))
 PURPOSE = os.environ.get('TRIDUO_PURPOSE', 'game')
+# Above this many triangles, a scene keeps repeated objects as copies of one shared mesh, so each
+# shape is stored once in the blend file and the GLB instead of once per copy.
+SHARE_ABOVE = int(os.environ.get('TRIDUO_SHARE_ABOVE', '700000'))
 
 
 def mesh_objects():
@@ -1063,12 +1070,74 @@ def base_name(name):
     return name or previous
 
 
-def merge_repeated_fill(objects, low, high):
+def triangle_total(objects):
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    total = 0
+    for obj in objects:
+        evaluated = obj.evaluated_get(depsgraph)
+        mesh = evaluated.to_mesh()
+        try:
+            mesh.calc_loop_triangles()
+            total += len(mesh.loop_triangles)
+        finally:
+            evaluated.to_mesh_clear()
+    return total
+
+
+def mesh_fingerprint(obj):
+    """A digest of a mesh's shape, faces, materials, and UVs: equal digests look the same."""
+    mesh = obj.data
+    digest = hashlib.sha1()
+    digest.update(f'{len(mesh.vertices)}|{len(mesh.loops)}|{len(mesh.polygons)}|'.encode())
+    digest.update('|'.join(slot.material.name if slot.material else '' for slot in obj.material_slots).encode())
+    co = array('f', [0.0]) * (len(mesh.vertices) * 3)
+    mesh.vertices.foreach_get('co', co)
+    digest.update(co.tobytes())
+    loops = array('i', [0]) * len(mesh.loops)
+    mesh.loops.foreach_get('vertex_index', loops)
+    digest.update(loops.tobytes())
+    faces = array('i', [0]) * len(mesh.polygons)
+    mesh.polygons.foreach_get('material_index', faces)
+    digest.update(faces.tobytes())
+    try:
+        mesh.polygons.foreach_get('use_smooth', faces)
+        digest.update(faces.tobytes())
+    except (AttributeError, TypeError):
+        pass
+    for layer in mesh.uv_layers:
+        uv = array('f', [0.0]) * (len(mesh.loops) * 2)
+        layer.data.foreach_get('uv', uv)
+        digest.update(layer.name.encode() + uv.tobytes())
+    return digest.digest()
+
+
+def share_identical_meshes(objects):
+    """Points copies with the same shape at one mesh, as a linked duplicate would."""
+    first = {}
+    shared = 0
+    for obj in objects:
+        if obj.data.shape_keys is not None or not obj.data.polygons:
+            continue
+        source = first.setdefault(mesh_fingerprint(obj), obj.data)
+        if source != obj.data:
+            obj.data = source
+            shared += 1
+    if shared:
+        print(f'TRIDUO_SHARED objects={shared}', flush=True)
+
+
+def shared_copies(objects):
+    """How many objects reuse a mesh another object already holds."""
+    return len(objects) - len({obj.data.as_pointer() for obj in objects})
+
+
+def merge_repeated_fill(objects, low, high, keep_shared):
     """Joins repeated props such as trees, rocks, and grass into one object per name, material, and area.
 
     A scene of a thousand separate objects redraws slowly when the view turns in Blender and in game
     engines. Copies are grouped only within one cell of an 8 by 8 grid over the scene, so the merged
     chunks stay local for culling and for the overview, and only names repeated eight times or more count.
+    A heavy scene keeps copies of a shared mesh apart: joining them would store the shape once per copy.
     """
     span = max(max(hi - lo for lo, hi in zip(low, high)), 1e-3)
     cell = span / 8
@@ -1076,6 +1145,7 @@ def merge_repeated_fill(objects, low, high):
         obj for obj in objects
         if obj.parent is None and not obj.children and not obj.constraints and obj.animation_data is None
         and obj.data.shape_keys is None and not obj.hide_render and not volume_only(obj)
+        and not (keep_shared and obj.data.users > 1)
     ]
     repeats = {}
     for obj in eligible:
@@ -1127,9 +1197,15 @@ def light_viewport(objects, low, high):
                     space.clip_end = max(space.clip_end, span * 3)
 
 
-def recalculate_normals(objects):
+def recalculate_normals(objects, keep_shared):
+    """Points every face outward. A shared mesh is fixed once for all its copies when keep_shared is set."""
+    seen = set()
     for obj in objects:
-        if obj.data.users > 1:
+        if keep_shared:
+            if obj.data.as_pointer() in seen:
+                continue
+            seen.add(obj.data.as_pointer())
+        elif obj.data.users > 1:
             obj.data = obj.data.copy()
         if not obj.data.polygons:
             continue
@@ -1524,7 +1600,12 @@ def main():
         scene.camera = cameras[0]
     budget = SCENE_BUDGET if scene_mode else ASSET_BUDGET
 
-    recalculate_normals(objects)
+    # A heavy scene keeps repeated shapes as copies of one mesh. An asset is moved and decimated as a
+    # whole, which needs a mesh of its own on every object.
+    keep_shared = scene_mode and triangle_total(objects) > SHARE_ABOVE
+    if keep_shared:
+        share_identical_meshes(objects)
+    recalculate_normals(objects, keep_shared)
     # A scene keeps its authored layout so its camera and lights stay aimed at the subject.
     if not scene_mode:
         _, low, high = metrics(objects)
@@ -1546,7 +1627,7 @@ def main():
         if max(abs((low[0] + high[0]) * 0.5), abs((low[1] + high[1]) * 0.5), abs(low[2])) > tolerance:
             raise RuntimeError('The evaluated geometry could not be aligned to the floor and centered.')
 
-    if scene_mode and merge_repeated_fill(objects, low, high):
+    if scene_mode and merge_repeated_fill(objects, low, high, keep_shared):
         objects = mesh_objects()
     light_viewport(objects, low, high)
 
@@ -1561,6 +1642,8 @@ def main():
     }
     if decimated:
         metadata['source_triangle_count'] = original_count
+    if keep_shared and shared_copies(objects):
+        metadata['shared_copies'] = shared_copies(objects)
     if 'FINISHED' not in bpy.ops.wm.save_as_mainfile(filepath=str(staging / 'asset.blend')):
         raise RuntimeError('Blender could not save the normalized blend file.')
     if 'FINISHED' not in bpy.ops.export_scene.gltf(
