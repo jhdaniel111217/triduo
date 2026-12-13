@@ -1757,3 +1757,87 @@ body {
 .status-pill.idle {
   display: none;
 }
+
+/* Claude sign-in: a small floating card under the top bar instead of a full-width strip. */
+.connect-card {
+  position: fixed;
+  z-index: 20;
+  top: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: min(460px, calc(100% - 32px));
+  padding: 12px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  background: var(--bg-elevated);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+}
+
+.connect-text {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.connect-text strong {
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.connect-text span {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.connect-spinner {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  border: 2px solid var(--border-strong);
+  border-top-color: #d97757;
+  border-radius: 50%;
+  animation: connect-spin 0.9s linear infinite;
+}
+
+@keyframes connect-spin {
+  to { transform: rotate(360deg); }
+}
+
+/* First-run notice. */
+.ai-notice h2 {
+  margin: 0 0 12px;
+  font-size: 16px;
+}
+
+.ai-notice p {
+  margin: 0 0 10px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.ai-notice-terms {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin: 4px 0 16px;
+  padding: 0;
+  list-style: none;
+  font-size: 12.5px;
+}
+
+.ai-notice form {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.home-note {
+  margin: 4px 0 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+}

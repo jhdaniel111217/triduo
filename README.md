@@ -36,6 +36,12 @@ Requirements: a Gemini, ChatGPT, or Claude account (Claude needs a paid plan); B
 
 The macOS build is not notarized yet, so the first time you open it, right-click Triduo in Applications and choose Open.
 
+## Good to know
+
+- Triduo is built on generative AI. Gemini, ChatGPT, and Claude plan, write, and check your project, and they can be wrong. Review the code and files before you run, ship, or publish them.
+- Triduo signs in with your own AI accounts, and each account follows its provider's terms: [Google (Gemini)](https://geminicli.com/docs/tos-privacy), [OpenAI](https://openai.com/policies/terms-of-use), [Anthropic](https://www.anthropic.com/legal/consumer-terms). Providers can change what third-party apps may do with a subscription, and how you use your accounts is up to you.
+- Claude needs a paid plan (Pro or Max).
+
 ## Build from source
 
 Triduo is a [Tauri 2](https://tauri.app) app (Rust + React + TypeScript).

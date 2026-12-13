@@ -394,6 +394,16 @@ h1 {
 
 .cta-row.center { justify-content: center; }
 
+.notice {
+  max-width: 620px;
+  margin: 26px auto 0 !important;
+  color: var(--text-3) !important;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.notice a { color: var(--text-2); }
+
 /* Open source */
 .open-source {
   display: grid;

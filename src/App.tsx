@@ -559,7 +559,14 @@ function loadProviderSettings(): AllProviderSettings {
   }
   return defaults;
 }
-const CLAUDE_PLAN_NOTICE = "Claude Code requires an eligible plan. Free plans can’t connect.";
+const CLAUDE_PLAN_NOTICE = "Claude needs a paid plan (Pro or Max). Free accounts can’t connect.";
+/** Shown once before the first run: what Triduo is, and whose rules the AI accounts follow. */
+const AI_NOTICE_KEY = "triduo.ai-notice-seen";
+const PROVIDER_TERMS: { name: string; url: string }[] = [
+  { name: "Google (Gemini)", url: "https://geminicli.com/docs/tos-privacy" },
+  { name: "OpenAI (ChatGPT, Codex)", url: "https://openai.com/policies/terms-of-use" },
+  { name: "Anthropic (Claude)", url: "https://www.anthropic.com/legal/consumer-terms" },
+];
 /** Repairs per run. Small slips in generated code nearly always clear within four tries. */
 const MAX_RETRIES = 4;
 /** Repairs by the same agent before another connected agent takes over the failing file. */
@@ -995,6 +1002,13 @@ function App() {
   const [copiedAgent, setCopiedAgent] = useState<number | null>(null);
   const benchmarkDialog = useRef<HTMLDialogElement>(null);
   const setupDialog = useRef<HTMLDialogElement>(null);
+  const aiNoticeDialog = useRef<HTMLDialogElement>(null);
+
+  useEffect(() => {
+    let seen = false;
+    try { seen = localStorage.getItem(AI_NOTICE_KEY) === "1"; } catch { /* storage unavailable */ }
+    if (!seen) aiNoticeDialog.current?.showModal();
+  }, []);
   const [prerequisites, setPrerequisites] = useState<Prerequisite[] | null>(null);
   const [checkingSetup, setCheckingSetup] = useState(false);
   /** Programs a run is about to need but cannot find, and how to go on without them. */
@@ -1243,13 +1257,13 @@ function App() {
   async function handleSetupCli(agent: AgentType) {
     if (activeOperation.current || connectingAgent) return;
     setConnectingAgent(agent);
-    setStatus(`Connecting ${AGENT_LABELS[agent]}… Initial setup may download a component.`);
+    setStatus(`Connecting ${PROVIDER_NAMES[agent]}… The first time may download a component.`);
     try {
       setStatus(await invoke<string>("setup_cli_agent", { agent }));
     } catch (error) {
       const message = errorMessage(error);
       if (agent === "claude") {
-        setStatus(message === "Claude sign-in canceled." ? message : `${message} ${CLAUDE_PLAN_NOTICE}`);
+        setStatus(message === "Claude sign-in canceled." ? message : `${message.replace(/\s*$/, "")} ${CLAUDE_PLAN_NOTICE}`);
       } else {
         setStatus(`Account connection failed · ${message}`);
       }
@@ -2418,11 +2432,28 @@ function App() {
       </header>
 
       {connectingAgent === "claude" && (
-        <div className="feedback-bar">
-          <span role="status">{CLAUDE_PLAN_NOTICE}</span>
+        <div className="connect-card" role="status">
+          <span className="connect-spinner" aria-hidden="true" />
+          <div className="connect-text">
+            <strong>{claudeSignInStarted ? "Finish signing in to Claude in your browser" : "Opening Claude sign-in…"}</strong>
+            <span>{CLAUDE_PLAN_NOTICE}</span>
+          </div>
           {claudeSignInStarted && <button type="button" className="btn" onClick={cancelClaudeSignIn}>Cancel</button>}
         </div>
       )}
+
+      <dialog className="model-settings ai-notice" ref={aiNoticeDialog} aria-labelledby="ai-notice-title"
+        onClose={() => { try { localStorage.setItem(AI_NOTICE_KEY, "1"); } catch { /* storage unavailable */ } }}>
+        <h2 id="ai-notice-title">Before you start</h2>
+        <p>Triduo is built on generative AI: Gemini, ChatGPT, and Claude plan, write, and check your project. AI can be wrong, so review the code and files before you run, ship, or publish them.</p>
+        <p>Triduo signs in with your own AI accounts. Each one follows its provider’s terms, and how you use your accounts is up to you. Providers can change what third-party apps may do with a subscription.</p>
+        <ul className="ai-notice-terms">
+          {PROVIDER_TERMS.map(({ name, url }) => (
+            <li key={url}><button type="button" className="result-link" onClick={() => void openUrl(url).catch(() => {})}>{name} terms</button></li>
+          ))}
+        </ul>
+        <form method="dialog"><button className="btn btn-primary" value="ok">Got it</button></form>
+      </dialog>
 
       <dialog className="model-settings" ref={modelDialog} aria-labelledby="model-settings-title"
         onClose={() => setModelsOpen(false)}>
@@ -2747,6 +2778,7 @@ function App() {
                   <button key={label} type="button" className="example-chip" onClick={() => setMission(prompt)}>{label}</button>
                 ))}
               </div>
+              <p className="home-note">Triduo uses generative AI (Gemini, ChatGPT, and Claude). Results can be wrong, so review the code before you run or publish it.</p>
             </div>
           ) : (
             <>
