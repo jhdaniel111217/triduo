@@ -400,6 +400,52 @@ function formatWhen(iso: string) {
   return new Date(time).toLocaleDateString();
 }
 
+/** A short library title: the first sentence of the request, without "make me…" endings or a tool preamble. */
+function shortTitle(title: string) {
+  let text = title.split(/(?<=[.!?。])\s|\r?\n/)[0].trim();
+  text = text.replace(/^(?:blender\s*)?python\s*스크립트로\s*/i, "");
+  text = text.replace(/\s*(?:을|를)?\s*(?:만들어\s*줘|만들어\s*주세요|만들어|해\s*줘|해\s*주세요|짜\s*줘)[.!?\s]*$/, "");
+  text = text.replace(/^(?:please\s+)?(?:build|create|make)\s+(?:me\s+)?/i, "").replace(/[.!?。]+$/, "");
+  return text ? text[0].toUpperCase() + text.slice(1) : title;
+}
+
+/** What a run made, read from its request: shown as a small tag beside the time. */
+function runKind(title: string) {
+  if (/blender|3d|모델|씬|scene|asset|에셋|roblox/i.test(title)) return "3D";
+  if (/웹|web|html|react|page|페이지|사이트|site|landing/i.test(title)) return "Web";
+  if (/api|server|서버|cli|python|script/i.test(title)) return "Code";
+  return "";
+}
+
+const OUTCOME_LABELS: Record<NonNullable<RunSummary["outcome"]>, string> = {
+  running: "Running", done: "Finished", failed: "Failed", stopped: "Stopped",
+};
+
+/** Library groups by when a run last changed: Today, Yesterday, Previous 7 days, Older. */
+function libraryGroup(iso: string) {
+  const time = new Date(iso);
+  if (!Number.isFinite(time.getTime())) return "Older";
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const day = new Date(time);
+  day.setHours(0, 0, 0, 0);
+  const days = Math.round((today.getTime() - day.getTime()) / 86_400_000);
+  if (days <= 0) return "Today";
+  if (days === 1) return "Yesterday";
+  if (days < 7) return "Previous 7 days";
+  return "Older";
+}
+
+/** The time for today's and yesterday's runs, the date for older ones. */
+function libraryWhen(iso: string) {
+  const time = new Date(iso);
+  if (!Number.isFinite(time.getTime())) return "";
+  const group = libraryGroup(iso);
+  return group === "Today" || group === "Yesterday"
+    ? time.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+    : time.toLocaleDateString([], { month: "short", day: "numeric" });
+}
+
 /** A program Triduo uses to build or check a kind of project, as check_prerequisites reports it. */
 interface Prerequisite {
   id: "blender" | "node" | "browser" | "python" | "cargo" | "dotnet";
@@ -1956,11 +2002,6 @@ function App() {
     }
   }
 
-  function openBenchmark() {
-    void loadBenchmarkHistory();
-    benchmarkDialog.current?.showModal();
-  }
-
   async function saveBenchmark(report: BenchmarkReport) {
     try {
       await invoke("save_benchmark_report", { report });
@@ -2183,73 +2224,86 @@ function App() {
   const composer = (
     <>
       <div className="mission-box">
-        <div className="composer-options" ref={teamAnchor}>
-          <button type="button" className="composer-plus" aria-label="Options" aria-expanded={teamOpen} disabled={isRunning}
-            title={`Folder, team, and speed · ${teamSummary}`} onClick={() => setTeamOpen((open) => !open)}>
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
-              <line x1="8" y1="3" x2="8" y2="13" />
-              <line x1="3" y1="8" x2="13" y2="8" />
-            </svg>
-          </button>
-          {teamOpen && (
-            <div className="team-menu composer-menu" role="group" aria-label="Run options">
-              {isHome && (
-                <>
-                  <span className="team-row-label">Folder</span>
-                  <div className="composer-folder">
-                    <input
-                      id="workspace-path"
-                      className="feedback-input"
-                      type="text"
-                      aria-label="Workspace folder"
-                      placeholder="New folder"
-                      value={workspacePath}
-                      onChange={(event) => setWorkspacePath(event.target.value)}
-                      disabled={isRunning || pickingWorkspace}
-                    />
-                    <button type="button" className="btn" onClick={handlePickWorkspace} disabled={isRunning || pickingWorkspace}>
-                      Browse
+          <textarea
+            className="mission-input"
+            rows={2}
+            placeholder={canRefine ? "Describe a change to this result" : "For example: a to-do app with a dark theme, or a low-poly spaceship"}
+            value={mission}
+            onChange={(e) => setMission(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !isRunning) {
+                e.preventDefault();
+                handleComposerSend();
+              }
+            }}
+          />
+        <div className="composer-toolbar">
+          <div className="composer-options" ref={teamAnchor}>
+            <button type="button" className="composer-plus" aria-label="Options" aria-expanded={teamOpen} disabled={isRunning}
+              title={`Folder, team, and speed · ${teamSummary}`} onClick={() => setTeamOpen((open) => !open)}>
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+                <line x1="8" y1="3" x2="8" y2="13" />
+                <line x1="3" y1="8" x2="13" y2="8" />
+              </svg>
+            </button>
+            {teamOpen && (
+              <div className="team-menu composer-menu" role="group" aria-label="Run options">
+                {isHome && (
+                  <>
+                    <span className="team-row-label">Folder</span>
+                    <div className="composer-folder">
+                      <input
+                        id="workspace-path"
+                        className="feedback-input"
+                        type="text"
+                        aria-label="Workspace folder"
+                        placeholder="New folder"
+                        value={workspacePath}
+                        onChange={(event) => setWorkspacePath(event.target.value)}
+                        disabled={isRunning || pickingWorkspace}
+                      />
+                      <button type="button" className="btn" onClick={handlePickWorkspace} disabled={isRunning || pickingWorkspace}>
+                        Browse
+                      </button>
+                    </div>
+                  </>
+                )}
+                <span className="team-row-label" id="run-speed">Speed</span>
+                <div className="team-options speed-options" role="radiogroup" aria-labelledby="run-speed">
+                  {(["fast", "quality"] as const).map((choice) => (
+                    <button key={choice} type="button" role="radio" aria-checked={speed === choice} className="team-option" disabled={isRunning}
+                      title={choice === "fast"
+                        ? "Fast: no code cross-review, one review round, and lighter effort, for a quicker result"
+                        : "Quality: a second agent reads the code, up to three review rounds and the effort each task needs"}
+                      onClick={() => setSpeed(choice)}>
+                      {choice === "fast" ? "Fast" : "Quality"}
                     </button>
-                  </div>
-                </>
-              )}
-              <span className="team-row-label" id="run-speed">Speed</span>
-              <div className="team-options speed-options" role="radiogroup" aria-labelledby="run-speed">
-                {(["fast", "quality"] as const).map((choice) => (
-                  <button key={choice} type="button" role="radio" aria-checked={speed === choice} className="team-option" disabled={isRunning}
-                    title={choice === "fast"
-                      ? "Fast: no code cross-review, one review round, and lighter effort, for a quicker result"
-                      : "Quality: a second agent reads the code, up to three review rounds and the effort each task needs"}
-                    onClick={() => setSpeed(choice)}>
-                    {choice === "fast" ? "Fast" : "Quality"}
-                  </button>
-                ))}
+                  ))}
+                </div>
+                <span className="team-row-label" id="team-commander">Commander</span>
+                <div className="team-options" role="radiogroup" aria-labelledby="team-commander">
+                  {ALL_AGENTS.map((agent) => (
+                    <button key={agent} type="button" role="radio" aria-checked={commander === agent}
+                      className="team-option" disabled={isRunning} onClick={() => handleSelectCommander(agent)}>
+                      {PROVIDER_NAMES[agent]}
+                    </button>
+                  ))}
+                </div>
+                <span className="team-row-label" id="team-helpers">Helpers</span>
+                <div className="team-options" role="group" aria-labelledby="team-helpers">
+                  {ALL_AGENTS.map((agent) => (
+                    <button key={agent} type="button" aria-pressed={agent === commander || enabledWorkers[agent]}
+                      className="team-option" disabled={isRunning || agent === commander}
+                      title={agent === commander ? "Already on the team as the commander" : undefined}
+                      onClick={() => toggleWorker(agent)}>
+                      {PROVIDER_NAMES[agent]}
+                    </button>
+                  ))}
+                </div>
+                <p className="team-note">The commander plans the work and builds part of it. Helpers build the rest at the same time.</p>
               </div>
-              <span className="team-row-label" id="team-commander">Commander</span>
-              <div className="team-options" role="radiogroup" aria-labelledby="team-commander">
-                {ALL_AGENTS.map((agent) => (
-                  <button key={agent} type="button" role="radio" aria-checked={commander === agent}
-                    className="team-option" disabled={isRunning} onClick={() => handleSelectCommander(agent)}>
-                    {PROVIDER_NAMES[agent]}
-                  </button>
-                ))}
-              </div>
-              <span className="team-row-label" id="team-helpers">Helpers</span>
-              <div className="team-options" role="group" aria-labelledby="team-helpers">
-                {ALL_AGENTS.map((agent) => (
-                  <button key={agent} type="button" aria-pressed={agent === commander || enabledWorkers[agent]}
-                    className="team-option" disabled={isRunning || agent === commander}
-                    title={agent === commander ? "Already on the team as the commander" : undefined}
-                    onClick={() => toggleWorker(agent)}>
-                    {PROVIDER_NAMES[agent]}
-                  </button>
-                ))}
-              </div>
-              <p className="team-note">The commander plans the work and builds part of it. Helpers build the rest at the same time.</p>
-            </div>
-          )}
-        </div>
-        <div className="composer-main">
+            )}
+          </div>
           {(folderName || speed === "fast") && (
             <div className="composer-chips">
               {folderName && (
@@ -2263,30 +2317,22 @@ function App() {
               {speed === "fast" && <span className="composer-chip">Fast</span>}
             </div>
           )}
-          <textarea
-            className="mission-input"
-            rows={2}
-            placeholder={canRefine ? "Describe a change to this result" : "Describe the software change or 3D asset you want to build."}
-            value={mission}
-            onChange={(e) => setMission(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !isRunning) {
-                e.preventDefault();
-                handleComposerSend();
-              }
-            }}
-          />
+          <div className="composer-spacer" />
+          {!isRunning ? (
+            <button type="button" className="composer-send" onClick={handleComposerSend}
+              aria-label={canRefine ? "Send" : "Run"} title={canRefine ? "Send" : "Run"}
+              disabled={connectingAgent !== null || pickingWorkspace || (!isHome && !mission.trim())}>
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <line x1="8" y1="13" x2="8" y2="3" />
+                <polyline points="3.5 7.5 8 3 12.5 7.5" />
+              </svg>
+            </button>
+          ) : (
+            <button type="button" className="composer-send stop" onClick={handleStop} aria-label="Stop" title="Stop">
+              <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1" width="10" height="10" rx="2" fill="currentColor" /></svg>
+            </button>
+          )}
         </div>
-        {!isRunning ? (
-          <button className="btn btn-primary mission-submit" onClick={handleComposerSend}
-            disabled={connectingAgent !== null || pickingWorkspace || (!isHome && !mission.trim())}>
-            {canRefine ? "Send" : "Run"}
-          </button>
-        ) : (
-          <button className="btn btn-danger mission-submit" onClick={handleStop}>
-            Stop
-          </button>
-        )}
       </div>
     </>
   );
@@ -2302,11 +2348,19 @@ function App() {
               <line x1="6" y1="2.5" x2="6" y2="13.5" />
             </svg>
           </button>
-          <div className="brand-logo">
-            <span className="brand-mark" />
-            TRIDUO
+          <div className="brand-logo" aria-label="Triduo">
+            <span aria-hidden="true">tr</span>
+            <span className="brand-i" aria-hidden="true">
+              ı
+              <svg className="brand-dots" viewBox="0 0 10 9" aria-hidden="true">
+                <circle cx="5" cy="2.2" r="2.2" />
+                <circle cx="2" cy="7" r="1.7" />
+                <circle cx="8" cy="7" r="1.7" />
+              </svg>
+            </span>
+            <span aria-hidden="true">duo</span>
           </div>
-          <div className={`status-pill ${isRunning ? "active" : ""}`} role="status" title={status}>
+          <div className={`status-pill ${isRunning ? "active" : ""}${!isRunning && stepStage === "idle" && status === "Ready" ? " idle" : ""}`} role="status" title={status}>
             <span
               className="pulse-dot"
               style={
@@ -2583,70 +2637,77 @@ function App() {
       <div className="app-body">
         {sidebarOpen && (
           <aside className="sidebar" aria-label="Library and settings">
-            <button type="button" className="btn btn-primary sidebar-new" onClick={startNewTask} disabled={isRunning}>
-              + New task
+            <button type="button" className="sidebar-new" onClick={startNewTask} disabled={isRunning}>
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+                <path d="M11.5 2.5l2 2L6 12H4v-2z" />
+                <line x1="2" y1="14.5" x2="14" y2="14.5" />
+              </svg>
+              New task
             </button>
-            <p className="sidebar-label">Library</p>
             <ul className="library-list">
               {library.length === 0 && <li className="library-empty">Finished runs appear here.</li>}
-              {library.map((item) => (
+              {library.map((item, index) => {
+                const group = libraryGroup(item.updatedAt);
+                const kind = runKind(item.title);
+                const outcome = item.outcome ?? "stopped";
+                return [
+                  (index === 0 || libraryGroup(library[index - 1].updatedAt) !== group) && (
+                    <li key={`group-${group}`} className="library-group" aria-hidden="true">{group}</li>
+                  ),
                 <li key={item.id} className={item.id === currentRunId ? "active" : undefined}>
-                  <button type="button" className="library-item" disabled={isRunning} title={item.title}
+                  <button type="button" className="library-item" disabled={isRunning} title={`${item.title}\n${OUTCOME_LABELS[outcome]} · ${formatWhen(item.updatedAt)}`}
                     onClick={() => void openRunRecord(item.id)}>
-                    <span className={`library-dot ${item.outcome ?? ""}`} aria-hidden="true" />
-                    <span className="library-title">{item.title}</span>
-                    <small>{formatWhen(item.updatedAt)}</small>
+                    <span className="library-title">{shortTitle(item.title)}</span>
+                    <small>
+                      <span className={`library-dot ${outcome}`} aria-label={OUTCOME_LABELS[outcome]} />
+                      {outcome === "failed" || outcome === "stopped" ? `${OUTCOME_LABELS[outcome]} · ` : ""}
+                      {kind && `${kind} · `}{libraryWhen(item.updatedAt)}
+                    </small>
                   </button>
                   <button type="button" className="library-delete" aria-label={`Remove ${item.title} from the library`}
                     disabled={isRunning} onClick={() => void deleteRunRecord(item.id)}>
                     ×
                   </button>
-                </li>
-              ))}
+                </li>,
+                ];
+              })}
             </ul>
             <div className="sidebar-footer">
-              <p className="sidebar-label">Accounts</p>
-              <div className="sidebar-accounts">
+              <div className="sidebar-accounts" role="group" aria-label="AI accounts">
                 {ALL_AGENTS.map((agent) => {
                   const connected = cliReady[agent];
                   const checking = agent === "gemini" && geminiStartup === "checking";
                   const checkFailed = agent === "gemini" && geminiStartup === "failed";
+                  const state = agent === connectingAgent || checking ? "pending" : connected ? "on" : "off";
                   return (
                     <button
                       key={agent}
-                      className="btn"
+                      type="button"
+                      className={`account-chip ${state}`}
                       disabled={isRunning || connectingAgent !== null}
                       onClick={() => handleSetupCli(agent)}
                       title={checking ? "Checking saved Gemini connection"
                         : checkFailed ? "Gemini connection check failed. Click to retry."
-                        : connected ? `${AGENT_LABELS[agent]} connected`
-                        : agent === "claude" ? CLAUDE_PLAN_NOTICE : `Connect ${AGENT_LABELS[agent]}`}
+                        : agent === connectingAgent ? `Connecting ${PROVIDER_NAMES[agent]}…`
+                        : connected ? `${PROVIDER_NAMES[agent]} connected`
+                        : agent === "claude" ? CLAUDE_PLAN_NOTICE : `Connect ${PROVIDER_NAMES[agent]}`}
                     >
-                      <span
-                        style={{
-                          width: "6px",
-                          height: "6px",
-                          borderRadius: "50%",
-                          backgroundColor: connected ? "#10b981" : "#f59e0b",
-                          boxShadow: connected ? "0 0 6px rgba(16, 185, 129, 0.7)" : "none",
-                        }}
-                      />
-                      {agent === connectingAgent ? `${AGENT_LABELS[agent]} connecting…` : checking && !connected ? "GEMINI checking…" : AGENT_LABELS[agent]}
+                      <span className="account-dot" aria-hidden="true" />
+                      {PROVIDER_NAMES[agent]}
                     </button>
                   );
                 })}
               </div>
               <div className="sidebar-tools">
-                <button type="button" className="btn model-settings-trigger" aria-haspopup="dialog" onClick={openModelSettings}>
+                <button type="button" className="sidebar-tool" aria-haspopup="dialog" onClick={openModelSettings}>
                   Models
                 </button>
-                <button type="button" className={`btn model-settings-trigger${missingCore.length ? " setup-missing" : ""}`} aria-haspopup="dialog"
-                  onClick={openSetup} title={missingCore.length ? `Not installed: ${missingCore.map(({ label }) => label).join(", ")}` : "Programs Triduo uses"}>
-                  {missingCore.length ? `Setup · ${missingCore.length} missing` : "Setup"}
-                </button>
-                <button type="button" className="btn model-settings-trigger" aria-haspopup="dialog" onClick={openBenchmark}>
-                  {benchmarking ? `Benchmark ${benchmarkStep} · running` : "Benchmark"}
-                </button>
+                {missingCore.length > 0 && (
+                  <button type="button" className="sidebar-tool setup-missing" aria-haspopup="dialog" onClick={openSetup}
+                    title={`Not installed: ${missingCore.map(({ label }) => label).join(", ")}`}>
+                    {missingCore.length === 1 ? "1 program missing" : `${missingCore.length} programs missing`}
+                  </button>
+                )}
               </div>
             </div>
           </aside>

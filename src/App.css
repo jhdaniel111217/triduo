@@ -52,7 +52,6 @@ body {
   background:
     radial-gradient(ellipse 70% 35% at 50% -10%, rgba(59, 130, 246, 0.11), transparent),
     var(--bg-root);
-  border: 1px solid var(--border-subtle);
 }
 
 /* 프레임리스 커스텀 타이틀바 */
@@ -63,8 +62,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  background: rgba(5, 5, 7, 0.85);
-  border-bottom: 1px solid var(--border-subtle);
+  background: transparent;
   -webkit-app-region: drag;
 }
 
@@ -88,21 +86,37 @@ body {
 
 .brand-logo {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  font-weight: 700;
-  letter-spacing: 0.14em;
+  align-items: baseline;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
   color: #ffffff;
 }
 
-.brand-mark {
-  width: 14px;
-  height: 14px;
-  border-radius: 4px;
-  background: linear-gradient(135deg, #ffffff 0%, #52525b 100%);
-  box-shadow: 0 0 12px rgba(255, 255, 255, 0.25);
+/* Wordmark: lowercase "triduo" whose i carries three dots, one commander and two workers. */
+:root {
+  --brand: #c6ff3d;
 }
+
+.brand-i {
+  position: relative;
+  display: inline-block;
+}
+
+.brand-dots {
+  position: absolute;
+  left: 50%;
+  top: 0.03em;
+  width: 0.42em;
+  height: 0.36em;
+  transform: translateX(-50%);
+}
+
+/* The three dots carry the same colors as the app icon's three fields. */
+.brand-dots circle:nth-child(1) { fill: #d97757; }
+.brand-dots circle:nth-child(2) { fill: #10a37f; }
+.brand-dots circle:nth-child(3) { fill: #7b61ff; }
 
 .status-pill {
   display: flex;
@@ -896,7 +910,32 @@ body {
 }
 
 .sidebar-new {
-  justify-content: center;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.sidebar-new:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.sidebar-new:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.sidebar-new svg {
+  color: var(--text-secondary);
 }
 
 .sidebar-label {
@@ -1082,20 +1121,8 @@ body {
   margin-right: 0;
 }
 
-.home-hero .mission-box {
-  padding: 14px;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  align-items: center;
-}
-
-.home-hero .mission-input {
-  flex-basis: 100%;
-}
-
 .home-hero .mission-input {
   min-height: 72px;
-  font-size: 14.5px;
 }
 
 .home-examples {
@@ -1426,24 +1453,60 @@ body {
   margin: 0;
 }
 
-/* The + button in the composer holds the folder, speed, and team choices. */
+/* Composer: the message on top, a quiet toolbar with + and send below. */
+.mission-box {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  padding: 12px 12px 10px 16px;
+  border-radius: 20px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 16px 40px rgba(0, 0, 0, 0.35);
+}
+
+.mission-box:focus-within {
+  border-color: var(--border-strong);
+}
+
+.mission-box .mission-input {
+  width: 100%;
+  flex: none;
+  text-align: left;
+  min-height: 44px;
+  max-height: 240px;
+  padding: 4px 0 0;
+  font-size: 14.5px;
+  field-sizing: content;
+}
+
+.composer-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.composer-spacer {
+  flex: 1;
+}
+
 .composer-options {
   position: relative;
-  align-self: flex-end;
 }
 
 .composer-plus {
-  width: 34px;
-  height: 34px;
+  width: 32px;
+  height: 32px;
   display: flex;
   align-items: center;
   justify-content: center;
-  border-radius: 8px;
-  border: 1px solid var(--border-strong);
+  margin-left: -6px;
+  border-radius: 999px;
+  border: 0;
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease, transform 0.15s ease;
+  transition: background 0.15s ease, color 0.15s ease;
 }
 
 .composer-plus:hover:not(:disabled),
@@ -1452,12 +1515,12 @@ body {
   color: var(--text-primary);
 }
 
-.composer-plus[aria-expanded="true"] svg {
-  transform: rotate(45deg);
+.composer-plus svg {
+  transition: transform 0.18s ease;
 }
 
-.composer-plus svg {
-  transition: transform 0.15s ease;
+.composer-plus[aria-expanded="true"] svg {
+  transform: rotate(45deg);
 }
 
 .composer-plus:disabled {
@@ -1465,8 +1528,44 @@ body {
   cursor: default;
 }
 
+.composer-send {
+  width: 32px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  border: 0;
+  background: var(--text-primary);
+  color: var(--bg-root);
+  cursor: pointer;
+  transition: opacity 0.15s ease, transform 0.1s ease;
+}
+
+.composer-send:hover:not(:disabled) {
+  opacity: 0.88;
+}
+
+.composer-send:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.composer-send:disabled {
+  opacity: 0.25;
+  cursor: default;
+}
+
+.composer-send.stop {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+}
+
 .composer-menu {
+  top: auto;
+  bottom: calc(100% + 10px);
   min-width: 340px;
+  border-radius: 14px;
 }
 
 .composer-folder {
@@ -1482,18 +1581,11 @@ body {
   grid-template-columns: repeat(2, 1fr);
 }
 
-.composer-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
 .composer-chips {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+
 }
 
 .composer-chip {
@@ -1501,11 +1593,10 @@ body {
   align-items: center;
   gap: 4px;
   max-width: 240px;
-  height: 22px;
-  padding: 0 8px;
-  border-radius: 6px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
   background: var(--bg-hover);
-  border: 1px solid var(--border-subtle);
   color: var(--text-secondary);
   font-size: 11.5px;
   white-space: nowrap;
@@ -1528,6 +1619,141 @@ body {
 }
 
 /* macOS: the system traffic lights sit at the left of the top bar. */
+/* macOS: the traffic lights stay where the system puts them, so the bar
+   lines its row up with their center line instead of moving them. */
 .topbar.mac {
-  padding-left: 84px;
+  height: 44px;
+  min-height: 44px;
+  padding-left: 80px;
+  padding-top: 3px;
+  align-items: flex-start;
+}
+
+.topbar.mac .brand-group,
+.topbar.mac .topbar-actions {
+  height: 26px;
+}
+
+/* Library: grouped by day, short titles, status and kind on the second line. */
+.library-group {
+  padding: 14px 8px 4px;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.library-list li.library-group:hover {
+  background: transparent;
+}
+
+.library-list li.library-group:first-child {
+  padding-top: 6px;
+}
+
+.library-item {
+  grid-template-columns: 1fr;
+  row-gap: 2px;
+  padding: 7px 10px;
+}
+
+.library-item small {
+  grid-column: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.library-item .library-dot {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+}
+
+.library-dot.stopped { background: var(--text-muted); }
+
+/* Accounts: one light row per AI, stacked; the dot is the connection state. */
+.sidebar-accounts {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.account-chip {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.account-chip:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.account-chip:disabled {
+  cursor: default;
+}
+
+.account-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #f59e0b;
+  flex-shrink: 0;
+}
+
+.account-chip.on .account-dot {
+  background: var(--accent-emerald);
+  box-shadow: 0 0 6px rgba(16, 185, 129, 0.6);
+}
+
+.account-chip.pending .account-dot {
+  background: var(--text-muted);
+  animation: account-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes account-pulse {
+  50% { opacity: 0.3; }
+}
+
+.sidebar-tools {
+  display: flex;
+  gap: 2px;
+}
+
+.sidebar-tool {
+  height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.sidebar-tool:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.sidebar-tool.setup-missing {
+  color: #fcd34d;
+}
+
+/* The status pill only shows when there is something to report. */
+.status-pill.idle {
+  display: none;
 }
