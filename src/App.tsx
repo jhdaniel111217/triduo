@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -130,8 +130,6 @@ interface RunContext {
   report: RunReport;
   /** Benchmark runs leave the finished project closed instead of opening it. */
   quiet?: boolean;
-  /** Examples the user gave with the request; they become saved checks once the first build has a page. */
-  draftExamples?: DraftExample[];
 }
 
 function newRunReport(): RunReport {
@@ -333,6 +331,9 @@ const PROVIDER_SETTINGS_KEY = "triduo.provider-settings";
 const SIDEBAR_KEY = "triduo.sidebar-open";
 const FIGMA_TOKEN_KEY = "triduo.figma-token";
 /** A Figma design link; the run reads its frame and builds to it. */
+/** macOS draws its own traffic-light window buttons over the top bar. */
+const IS_MAC = /Macintosh|Mac OS X/.test(navigator.userAgent);
+
 const FIGMA_LINK = /figma\.com\/(?:design|file|proto)\/[A-Za-z0-9]+/i;
 
 /** One run in the library, as the sidebar lists it. */
@@ -349,6 +350,9 @@ interface RunSummary {
 interface Turn {
   text: string;
   summary?: string;
+  /** The commander's answer when the message was a question rather than a change. */
+  reply?: string;
+  replyFrom?: AgentType;
 }
 
 /** The progress steps a run shows, and the stages each covers. */
@@ -515,88 +519,37 @@ const MAX_RETRIES = 4;
 /** Repairs by the same agent before another connected agent takes over the failing file. */
 const REPAIRS_BEFORE_HANDOFF = 2;
 
-/**
- * A user's example of how the page must behave, saved in the project as an acceptance criterion.
- * Triduo replays its check in a browser after every build, and a build that breaks it is repaired.
- */
-interface SavedExample {
-  id: string;
-  /** What the user does, in their words. */
-  steps: string;
-  /** What they should then see. */
-  expect: string;
-  /** The check an agent wrote once from steps and expect. Agents cannot change it afterwards. */
-  script: string;
-  createdAt: string;
-  last?: { pass: boolean; expected: string; actual: string; at: string };
-}
-
-interface ExampleOutcome {
-  id: string;
-  pass: boolean;
-  expected: string;
-  actual: string;
-}
-
-/** A saved example that a requested change would make wrong, and what it should expect afterwards. */
-interface ExampleConflict {
-  id: string;
-  steps: string;
-  oldExpect: string;
-  reason: string;
-  expect: string;
-}
-
-const CONFLICT_RULE = [
-  "The user wants to change a project that has saved examples: acceptance checks the finished app must keep passing.",
-  "Decide which examples the requested change makes wrong. An example is wrong when the app, built exactly as the change asks, would give a different result for that example's steps.",
-  "Work out the numbers. Ignore examples whose result the change does not affect, such as a restyle that keeps the same behavior.",
-  'Reply with only a JSON array: [] when no example is wrong, otherwise [{"id":"example id","reason":"one short sentence","expect":"what the example should expect after the change, in the style of the old expectation"}].',
+const FOLLOWUP_RULE = [
+  "You are the commander who planned this project and assigned its tasks. The user sent a follow-up message after the run.",
+  "Decide whether the message asks a question about the result, such as what was built, why, or how to use it, or asks for a change to the code.",
+  "For a question, answer it yourself from the [Plan], the [Tasks] and their code, in the language the user wrote in. Keep it short and do not write code blocks.",
+  "For a change, pick the task whose files the change concerns, and rewrite the message as one clear instruction for that task's worker, naming the files and what to change.",
+  'Reply with only JSON: {"mode":"answer","answer":"..."} or {"mode":"change","task_id":0,"instruction":"..."}.',
 ].join("\n");
 
-const EXAMPLE_RULE = [
-  "Write an automated check for the user's example. It runs inside the project's web page in a headless browser once the page has loaded, with empty storage.",
-  "First compare the example with the [Original Mission]. If the example's expected result contradicts what the mission asks for, for instance a total that leaves out a discount the mission requires, " +
-    "still write the check, but make its first line: // conflict: <one short sentence naming the mission rule it breaks>. Leave that line out when the example fits the mission or the mission does not say.",
-  "Return only one ```js block holding the body of an async function. These helpers are available:",
-  "find(target), fill(target, value), click(target), check(target, on = true), press(target, key), wait(ms),",
-  "text(target?) returns an element's visible text or an input's value, or the whole page's text without a target, and num(text) returns the first number in text with commas removed.",
-  "A target is a CSS selector, a field's label or placeholder, or visible text such as a button's label. Prefer the labels and text a user sees over ids, so the check keeps working after a redesign.",
-  "Do only the steps the example describes, then return { pass, expected, actual }, where expected and actual are short strings a person can compare.",
-  "Compare numbers with num() and allow rounding differences below one cent. Do not change the page's code, make network requests, or check things the example does not mention.",
-].join("\n");
+/** What the commander decided to do with a follow-up message. */
+type FollowUp =
+  | { mode: "answer"; answer: string }
+  | { mode: "change"; taskId: number; instruction: string }
+  | { mode: "unclear" };
 
-/** Tells agents which saved examples the project must keep passing. */
-/** An example written before the project exists, so it has no check script yet. */
-type DraftExample = Pick<SavedExample, "steps" | "expect">;
-
-const SUGGEST_RULE = [
-  "Suggest 3 or 4 examples that the finished app must pass, the way a person would check it by hand: what they do on the page and what they should then see.",
-  "Use exact values, labels, and button text from the request. Cover the main behavior first, then a rule or edge case the request names, such as a discount threshold or an empty input.",
-  "Each example must be checkable on the page itself. Reply with [] when the request is not a web page or web app.",
-  'Reply with only a JSON array: [{"steps":"I enter … and click …","expect":"what the page shows"}]. Start steps with "I".',
-].join("\n");
-
-function examplesNote(examples: DraftExample[]) {
-  if (!examples.length) return "";
-  return "[Saved Examples]\nThe user saved these examples as acceptance criteria. After every build Triduo replays them in a browser, " +
-    "and the build fails while any stops passing. Keep the labels and visible text they rely on.\n" +
-    examples.map(({ steps, expect }) => `- When ${steps} → expect ${expect}`).join("\n");
-}
-
-/** The repair request for examples that stopped passing, with each fixed check script. */
-function examplesFailureLog(failed: SavedExample[]) {
-  return "These saved examples failed in the browser. They are the user's acceptance criteria and their checks are fixed, " +
-    "so change the app until it behaves as each one describes. Do not remove or weaken a feature that the mission or a refinement request asks for just to make an example pass; " +
-    "fix the code that computes or shows the result instead.\n\n" +
-    failed.map(({ steps, expect, script, last }) =>
-      `Example: when ${steps}\nExpected: ${expect}\nThe check expected ${last?.expected || "the described result"} but found ${last?.actual || "something else"}\n` +
-      `Check script:\n${script}`).join("\n\n");
-}
-
-/** The worker that wrote the page, which fixes a failing example. */
-function pageOwner(tasks: WorkerTask[]) {
-  return Math.max(0, tasks.findIndex(({ output }) => /file(?:path)?:[ \t]*\S*\.(?:html?|[cm]?jsx?|tsx?|vue|svelte)\b/i.test(output)));
+function parseFollowUp(reply: string, taskIds: number[]): FollowUp {
+  const json = reply.match(/\{[\s\S]*\}/)?.[0];
+  if (!json) return { mode: "unclear" };
+  let value: { mode?: unknown; answer?: unknown; task_id?: unknown; instruction?: unknown };
+  try {
+    value = JSON.parse(json);
+  } catch {
+    return { mode: "unclear" };
+  }
+  if (value.mode === "answer" && typeof value.answer === "string" && value.answer.trim()) {
+    return { mode: "answer", answer: value.answer.trim() };
+  }
+  const taskId = Number(value.task_id);
+  if (value.mode === "change" && taskIds.includes(taskId)) {
+    return { mode: "change", taskId, instruction: typeof value.instruction === "string" ? value.instruction.trim() : "" };
+  }
+  return { mode: "unclear" };
 }
 
 /** A problem shown in plain words, with the raw log kept for "Technical details". */
@@ -609,7 +562,6 @@ interface Notice {
 function failureSummary(message: string, file: string | null, repairs: number) {
   const where = file ? ` in ${file}` : "";
   const tries = repairs ? ` after ${repairs} automatic fix${repairs === 1 ? "" : "es"}` : "";
-  if (/saved example/i.test(message)) return `The page still did not pass a saved example${tries}. Check the examples below, then select Refine.`;
   if (/blender/i.test(message)) return `The 3D script${where} still had a bug${tries}, so Triduo could not build the model.`;
   if (/invalid generated output|correction/i.test(message)) return `The AI's reply could not be turned into files${tries}.`;
   if (/test/i.test(message)) return `The project's tests still failed${tries}.`;
@@ -659,6 +611,17 @@ const FILE_RULE = [
   "<<<<<<< SEARCH\nexact, unique existing lines\n=======\nreplacement lines\n>>>>>>> REPLACE",
   "Match the current on-disk source. Later SEARCH blocks can match changes from earlier blocks in the same file. Omit placeholder comments.",
 ].join("\n");
+/**
+ * The bar every result is built to, so a one-line request still comes back as something people would
+ * keep using or build on, not a bare demo with the model's default look.
+ */
+const QUALITY_RULE = [
+  "Quality bar: treat a short request as the start of a real product, not a demo. Build what a thoughtful developer would ship from it: " +
+    "the features and small conveniences a user would expect, input validation, and empty, loading, and error states. When the request is specific, follow it exactly; add to it, never against it.",
+  "Anything with a screen gets a deliberate visual design that suits its subject and audience: a palette, a type hierarchy, a spacing scale, and one or two signature details, written as CSS custom properties. " +
+    "Never fall back on the generic default look: a flat gray page with one centered white card, a stock blue button, and system text with no hierarchy.",
+  "Finish the details: hover, focus, and active states, short transitions, a friendly empty state, comfortable layouts from 375px phones to wide screens, and real, specific text in the user's language instead of placeholders.",
+].join("\n");
 const REVIEW_RULE =
   "Inspect all worker outputs for cross-file import mismatches, missing types, or runtime bugs. " +
   "If no changes are needed, return exactly APPROVED on a single line. Otherwise, return only complete corrected file blocks. " +
@@ -666,7 +629,9 @@ const REVIEW_RULE =
 const WEB_REVIEW_CHECKS =
   "Review the web page Triduo built and opened in a browser. Compare the attached screenshot and the browser console with the mission. " +
   "Check that the requested content and features are visible; the layout is polished and readable; nothing overlaps, overflows, or is cut off; " +
-  "styles, fonts, and images loaded; and the console shows no errors. Judge what the screenshot and console show, and request only changes the mission needs. " +
+  "styles, fonts, and images loaded; and the console shows no errors. " +
+  "Also judge the design: the page must look deliberately designed for its subject. If it reads as a generic template, such as a flat gray page with one centered white card and a stock blue button, " +
+  "treat that as a problem and give it a distinct palette, typography, and detail without changing what it does. Judge what the screenshot and console show. " +
   "If the page meets the mission, return exactly VISUAL_OK on a single line.";
 const WEB_REVIEW_RULE = `${WEB_REVIEW_CHECKS} Otherwise, return only corrected file blocks.\n${FILE_RULE}`;
 /** The last round only judges the corrected page, so every correction is checked once more. */
@@ -974,11 +939,6 @@ function App() {
   const [deployArtifacts, setDeployArtifacts] = useState<GeneratedArtifact[]>([]);
   const [assetMeta, setAssetMeta] = useState<AssetMeta | null>(null);
   const [outputDir, setOutputDir] = useState("");
-  // Saved examples replay on web pages, so a Blender run has no use for them.
-  const isBlenderRun = useMemo(
-    () => workerTasks.some((task) => /^\s*(import bpy|from bpy\b)/m.test(task.output ?? "")),
-    [workerTasks],
-  );
   const [editors, setEditors] = useState<Editor[]>([]);
   const [pushing, setPushing] = useState(false);
   const [githubNote, setGithubNote] = useState<{ text: string; url?: string; failed?: boolean } | null>(null);
@@ -1022,21 +982,6 @@ function App() {
   /** The library entry the current run saves into; null for benchmark runs and before the first run. */
   const runIdentity = useRef<{ id: string; startedAt: string } | null>(null);
   const wasRunning = useRef(false);
-  const [examples, setExamples] = useState<SavedExample[]>([]);
-  const [exampleSteps, setExampleSteps] = useState("");
-  const [exampleExpect, setExampleExpect] = useState("");
-  const [exampleBusy, setExampleBusy] = useState(false);
-  /** Examples typed or picked on the home screen, sent with the next run. */
-  const [draftExamples, setDraftExamples] = useState<DraftExample[]>([]);
-  const [draftOpen, setDraftOpen] = useState(false);
-  const [draftSteps, setDraftSteps] = useState("");
-  const [draftExpect, setDraftExpect] = useState("");
-  const [suggestions, setSuggestions] = useState<DraftExample[]>([]);
-  const [suggesting, setSuggesting] = useState(false);
-  /** A new example that contradicts the original request, waiting for the user to keep or discard it. */
-  const [pendingExample, setPendingExample] = useState<{ example: SavedExample; reason: string } | null>(null);
-  /** Saved examples a requested change would break, and how to continue once the user agrees. */
-  const [exampleConflict, setExampleConflict] = useState<{ items: ExampleConflict[]; resume: () => void } | null>(null);
   const otherWorkers = ALL_AGENTS.filter((agent) => agent !== commander && enabledWorkers[agent]);
   // The commander always works too: it can take a share of the work or do a small task itself.
   const participants = [commander, ...otherWorkers];
@@ -1224,291 +1169,6 @@ function App() {
       setStepStage(record.stage === "error" || record.stage === "done" ? record.stage : "idle");
       setStatus(record.status || "Ready");
       setCommanderPlanLog(record.plan ?? "");
-    } catch (error) {
-      setStatus(errorMessage(error));
-    }
-  }
-
-  useEffect(() => {
-    if (!outputDir) {
-      setExamples([]);
-      return;
-    }
-    let current = true;
-    invoke<SavedExample[]>("load_examples", { workspaceDir: outputDir })
-      .then((list) => { if (current) setExamples(Array.isArray(list) ? list : []); })
-      .catch(() => { if (current) setExamples([]); });
-    return () => { current = false; };
-  }, [outputDir]);
-
-  /** A run registration for example work outside a build, so its agent call and browser can be stopped. */
-  function exampleOperation(): Operation {
-    const id = crypto.randomUUID();
-    return { id, registered: invoke<void>("begin_run", { runId: id }), stopped: false, startedAt: performance.now(), providers, speed: "quality" };
-  }
-
-  function endExampleOperation(operation: Operation) {
-    void operation.registered.then(() => invoke("end_run", { runId: operation.id })).catch(() => {});
-  }
-
-  /** Replays the project's saved examples and stores each result with the example. */
-  async function replayExamples(operation: Operation, workspaceDir: string) {
-    const saved = await invoke<SavedExample[]>("load_examples", { workspaceDir });
-    if (!Array.isArray(saved) || saved.length === 0) return [];
-    const outcomes = await invoke<ExampleOutcome[]>("run_example_checks", {
-      runId: operation.id, workspaceDir, checks: saved.map(({ id, script }) => ({ id, script })),
-    });
-    const at = new Date().toISOString();
-    const updated = saved.map((example) => {
-      const outcome = outcomes.find(({ id }) => id === example.id);
-      return outcome ? { ...example, last: { pass: outcome.pass, expected: outcome.expected, actual: outcome.actual, at } } : example;
-    });
-    setExamples(updated);
-    await invoke("save_examples", { workspaceDir, examples: updated }).catch(() => {});
-    return updated;
-  }
-
-  /** Turns the user's example into a check, tries it on the current page, and saves it in the project. */
-  /**
-   * Turns an example into a check, tries it on the current page, and adds it to the project's examples.
-   * Returns the saved example, or the agent's reason when the example contradicts the original request.
-   */
-  async function createExample(
-    operation: Operation, workspaceDir: string, steps: string, expect: string, missionText: string, files: WorkerTask[] = workerTasks,
-  ) {
-    const reply = await requestAgent(
-      operation, commander, EXAMPLE_RULE,
-      [`[Original Mission]\n${missionText || "Not recorded."}`, `[Example]\nWhen ${steps}\nExpect ${expect}`].join("\n\n"), workspaceDir,
-      files.length ? JSON.stringify(files.map(({ output }) => output)) : null, "low",
-    );
-    const script = (reply.match(/```(?:js|javascript)?[^\n]*\n([\s\S]*?)```/i)?.[1] ?? reply).trim();
-    if (!script) throw new Error("The agent did not write a check.");
-    const conflict = script.match(/^\s*\/\/\s*conflict:\s*(.+)$/im)?.[1].trim();
-    const [outcome] = await invoke<ExampleOutcome[]>("run_example_checks", {
-      runId: operation.id, workspaceDir, checks: [{ id: "new", script }],
-    });
-    const example: SavedExample = {
-      id: `ex-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, steps, expect, script, createdAt: new Date().toISOString(),
-      last: outcome ? { pass: outcome.pass, expected: outcome.expected, actual: outcome.actual, at: new Date().toISOString() } : undefined,
-    };
-    return { example, conflict };
-  }
-
-  async function storeExample(workspaceDir: string, example: SavedExample) {
-    const current = await invoke<SavedExample[]>("load_examples", { workspaceDir });
-    const list = [...(Array.isArray(current) ? current : []), example];
-    await invoke("save_examples", { workspaceDir, examples: list });
-    setExamples(list);
-  }
-
-  /** Reports a newly saved example; one the page does not meet yet is offered for Refine. */
-  function announceExample(example: SavedExample) {
-    if (example.last?.pass) {
-      setStatus("Saved example · It passes now, and Triduo will replay it after every change.");
-      return;
-    }
-    setStatus(`Saved example · The page does not match yet${example.last?.actual ? ` (found ${example.last.actual})` : ""}. Send the suggested message to fix the page.`);
-    setMission((current) => current.trim() ? current : `Make the saved example pass: when ${example.steps}, expect ${example.expect}.`);
-  }
-
-  /** Saves the example the form describes, unless it contradicts the original request; then the user decides. */
-  async function addExample() {
-    const steps = exampleSteps.trim();
-    const expect = exampleExpect.trim();
-    if (!steps || !expect || !outputDir || activeOperation.current || exampleBusy) return;
-    const operation = exampleOperation();
-    setExampleBusy(true);
-    setPendingExample(null);
-    setStatus(`Saved example · ${AGENT_LABELS[commander]} is turning your example into a check…`);
-    try {
-      await operation.registered;
-      const { example, conflict } = await createExample(operation, outputDir, steps, expect, lastContext.current?.mission ?? mission);
-      setExampleSteps("");
-      setExampleExpect("");
-      if (conflict) {
-        setPendingExample({ example, reason: conflict });
-        setStatus("Saved example · This example does not match your original request. Choose below whether to keep it.");
-        return;
-      }
-      await storeExample(outputDir, example);
-      announceExample(example);
-    } catch (error) {
-      setStatus(`The example was not saved · ${errorMessage(error)}`);
-    } finally {
-      setExampleBusy(false);
-      endExampleOperation(operation);
-    }
-  }
-
-  async function keepPendingExample() {
-    const pending = pendingExample;
-    if (!pending || !outputDir) return;
-    setPendingExample(null);
-    try {
-      await storeExample(outputDir, pending.example);
-      announceExample(pending.example);
-    } catch (error) {
-      setStatus(`The example was not saved · ${errorMessage(error)}`);
-    }
-  }
-
-  /**
-   * Asks the commander which saved examples a requested change would make wrong, with what each
-   * should expect afterwards, so a change and an example are never traded off silently.
-   */
-  async function findConflicts(operation: Operation, missionText: string, change: string, list: SavedExample[]): Promise<ExampleConflict[]> {
-    if (list.length === 0) return [];
-    const reply = await requestAgent(
-      operation, commander, CONFLICT_RULE,
-      [
-        `[Original Mission]\n${missionText}`,
-        `[Requested Change]\n${change}`,
-        `[Saved Examples]\n${JSON.stringify(list.map(({ id, steps, expect }) => ({ id, steps, expect })))}`,
-      ].join("\n\n"),
-      null, null, "low",
-    );
-    let items: unknown;
-    try {
-      items = JSON.parse(reply.match(/\[[\s\S]*\]/)?.[0] ?? "[]");
-    } catch {
-      return [];
-    }
-    if (!Array.isArray(items)) return [];
-    return items.flatMap((item) => {
-      const example = list.find(({ id }) => id === item?.id);
-      return example ? [{ id: example.id, steps: example.steps, oldExpect: example.expect, reason: String(item.reason ?? ""), expect: String(item.expect ?? "").trim() }] : [];
-    });
-  }
-
-  /** Removes examples the user agreed to change, before the change is built. */
-  async function retireExamples(workspaceDir: string, conflicts: ExampleConflict[]) {
-    const current = await invoke<SavedExample[]>("load_examples", { workspaceDir });
-    const list = (Array.isArray(current) ? current : []).filter(({ id }) => !conflicts.some((item) => item.id === id));
-    await invoke("save_examples", { workspaceDir, examples: list });
-    setExamples(list);
-  }
-
-  /** After the change is built, saves each changed example with its new expectation. */
-  async function renewExamples(operation: Operation, context: RunContext, workspaceDir: string, conflicts: ExampleConflict[], missionText: string) {
-    let failed = 0;
-    for (const item of conflicts.filter(({ expect }) => expect)) {
-      if (operation.stopped) return;
-      setStatus(`Saved examples · Updating "${item.steps}" to the new behavior…`);
-      try {
-        const { example } = await createExample(operation, workspaceDir, item.steps, item.expect, missionText);
-        await storeExample(workspaceDir, example);
-        if (!example.last?.pass) failed += 1;
-      } catch (error) {
-        failed += 1;
-        warn(context, `The example "${item.steps}" could not be updated; add it again if you still need it.`, error);
-      }
-    }
-    const renewed = conflicts.filter(({ expect }) => expect).length;
-    if (failed) {
-      setStatus(`The change is in place, but ${failed} updated example${failed === 1 ? " does" : "s do"} not pass yet. See Saved examples.`);
-    } else if (renewed) {
-      setStatus(`The change is in place, and ${renewed} saved example${renewed === 1 ? " was" : "s were"} updated to the new behavior.`);
-    }
-  }
-
-  /**
-   * Turns the examples given with the request into saved checks, once the first build has a page.
-   * An example that contradicts the request is still kept, since it is the user's more specific word, with a warning.
-   */
-  async function adoptDraftExamples(operation: Operation, context: RunContext, workspaceDir: string, tasks: WorkerTask[]) {
-    const drafts = context.draftExamples ?? [];
-    context.draftExamples = [];
-    for (const [index, draft] of drafts.entries()) {
-      if (operation.stopped) return;
-      setStatus(`Saved examples · Turning your example ${index + 1}/${drafts.length} into a check…`);
-      try {
-        const { example, conflict } = await createExample(operation, workspaceDir, draft.steps, draft.expect, context.mission, tasks);
-        await storeExample(workspaceDir, example);
-        if (conflict) warn(context, `Your example "${draft.steps} → ${draft.expect}" does not match the request: ${conflict} Triduo follows the example; delete it under Saved examples if it was a mistake.`);
-      } catch (error) {
-        if (operation.stopped) return;
-        warn(context, `Your example "${draft.steps}" could not be turned into a check. Add it again under Saved examples.`, error);
-      }
-    }
-  }
-
-  /** Asks the commander for examples that fit the request typed in the composer. */
-  async function suggestExamples() {
-    const goal = mission.trim();
-    if (!goal || suggesting || activeOperation.current) return;
-    const operation = exampleOperation();
-    setSuggesting(true);
-    setSuggestions([]);
-    setStatus(`Examples · ${AGENT_LABELS[commander]} is suggesting examples for your request…`);
-    try {
-      await operation.registered;
-      const reply = await requestAgent(operation, commander, SUGGEST_RULE, goal, null, null, "low");
-      let items: unknown = [];
-      try {
-        items = JSON.parse(reply.match(/\[[\s\S]*\]/)?.[0] ?? "[]");
-      } catch {
-        items = [];
-      }
-      const found = (Array.isArray(items) ? items : [])
-        .map((item) => ({ steps: String(item?.steps ?? "").trim().replace(/^when\s+/i, ""), expect: String(item?.expect ?? "").trim() }))
-        .filter(({ steps, expect }) => steps && expect)
-        .filter(({ steps, expect }) => !draftExamples.some((draft) => draft.steps === steps && draft.expect === expect))
-        .slice(0, 4);
-      setSuggestions(found);
-      setStatus(found.length ? "Examples · Select the suggestions you want Triduo to check." : "Examples · No examples fit this request; examples work for web pages.");
-    } catch (error) {
-      setStatus(`Could not suggest examples · ${errorMessage(error)}`);
-    } finally {
-      setSuggesting(false);
-      endExampleOperation(operation);
-    }
-  }
-
-  function addDraftExample() {
-    const steps = draftSteps.trim().replace(/^when\s+/i, "");
-    const expect = draftExpect.trim();
-    if (!steps || !expect) return;
-    setDraftExamples((drafts) => [...drafts, { steps, expect }]);
-    setDraftSteps("");
-    setDraftExpect("");
-  }
-
-  async function resolveConflict(update: boolean) {
-    const conflict = exampleConflict;
-    if (!conflict) return;
-    setExampleConflict(null);
-    if (update) {
-      conflict.resume();
-    } else {
-      setStatus("The change was not applied, and your saved examples are unchanged.");
-    }
-  }
-
-  async function checkAllExamples() {
-    if (!outputDir || activeOperation.current || exampleBusy) return;
-    const operation = exampleOperation();
-    setExampleBusy(true);
-    setStatus("Saved examples · Replaying them on the page…");
-    try {
-      await operation.registered;
-      const updated = await replayExamples(operation, outputDir);
-      const failed = updated.filter((example) => !example.last?.pass).length;
-      setStatus(failed ? `Saved examples · ${failed} of ${updated.length} no longer pass. Select Refine to fix the page.`
-        : `Saved examples · All ${updated.length} pass.`);
-    } catch (error) {
-      setStatus(`The examples could not be checked · ${errorMessage(error)}`);
-    } finally {
-      setExampleBusy(false);
-      endExampleOperation(operation);
-    }
-  }
-
-  async function deleteExample(id: string) {
-    if (!outputDir || exampleBusy) return;
-    const list = examples.filter((example) => example.id !== id);
-    try {
-      await invoke("save_examples", { workspaceDir: outputDir, examples: list });
-      setExamples(list);
     } catch (error) {
       setStatus(errorMessage(error));
     }
@@ -1951,31 +1611,6 @@ function App() {
       if (result.output_dir) setOutputDir(result.output_dir);
       setDeployArtifacts(result.artifacts);
       setAssetMeta(result.asset_meta);
-      // Saved examples are acceptance criteria: a build that breaks one goes to repair like a failing test.
-      if (result.success && !result.web_preview && context.draftExamples?.length) {
-        context.draftExamples = [];
-        warn(context, "Your examples were not saved: examples are checked on web pages, and this result has none.");
-      }
-      if (result.success && result.web_preview && result.output_dir) {
-        try {
-          if (context.draftExamples?.length) await adoptDraftExamples(operation, context, result.output_dir, tasks);
-          if (operation.stopped) return;
-          setStatus("Replaying saved examples in the browser…");
-          const saved = await replayExamples(operation, result.output_dir);
-          if (operation.stopped) return;
-          const failed = saved.filter((example) => !example.last?.pass);
-          if (saved.length) report.buildNotes.push(`Saved examples: ${saved.length - failed.length}/${saved.length} passed`);
-          if (failed.length) {
-            result = {
-              ...result, success: false, message: "A saved example failed", failed_agent: null, failed_file: null,
-              failed_output_index: pageOwner(tasks), error_log: examplesFailureLog(failed),
-            };
-          }
-        } catch (error) {
-          if (operation.stopped) return;
-          warn(context, "The saved examples could not be replayed this time; the build itself passed.", error);
-        }
-      }
       if (result.success) {
         let summary = result.message;
         report.testSuites = result.tests.length;
@@ -2139,7 +1774,7 @@ function App() {
   }
 
   async function handleStartCommand(skipSetupCheck = false) {
-    if (activeOperation.current || connectingAgent || pickingWorkspace || exampleBusy) return;
+    if (activeOperation.current || connectingAgent || pickingWorkspace) return;
     const goal = mission.trim();
     if (!goal) {
       setStatus("Enter a project goal.");
@@ -2159,23 +1794,19 @@ function App() {
       return;
     }
     if (!skipSetupCheck && !await setupReady(prerequisitesFor(goal), () => void handleStartCommand(true))) return;
-    const drafts = draftExamples;
-    setDraftExamples([]);
-    setSuggestions([]);
-    setDraftOpen(false);
     setMission("");
-    await runMission(goal, workspacePath.trim() || null, null, false, undefined, drafts);
+    await runMission(goal, workspacePath.trim() || null, null);
   }
 
   /** Plans, builds, verifies, and reviews one mission, and reports what happened. */
   async function runMission(
-    goal: string, workspaceDir: string | null, purpose: Purpose | null, quiet = false, agreed?: ExampleConflict[], drafts: DraftExample[] = [],
+    goal: string, workspaceDir: string | null, purpose: Purpose | null, quiet = false,
   ): Promise<RunReport> {
     const report = newRunReport();
-    if (!agreed) setTurns([{ text: goal }]);
+    setTurns([{ text: goal }]);
     // Without a fixed purpose the commander chooses one in its plan; the request's own words are the fallback.
     const context: RunContext = {
-      mission: goal, workspaceDir, appliedFiles: {}, purpose: purpose ?? detectPurpose(goal) ?? "game", report, quiet, draftExamples: drafts,
+      mission: goal, workspaceDir, appliedFiles: {}, purpose: purpose ?? detectPurpose(goal) ?? "game", report, quiet,
     };
     // Each run from the composer is a new library entry; benchmark runs stay out of the library.
     const identity = quiet ? null : { id: `run-${Date.now()}`, startedAt: new Date().toISOString() };
@@ -2194,26 +1825,6 @@ function App() {
     try {
       await operation.registered;
       if (operation.stopped) return report;
-      // Agents see the project's saved examples so they keep passing; the user's goal itself stays as typed.
-      let saved: SavedExample[] = workspaceDir ? await invoke<SavedExample[]>("load_examples", { workspaceDir }).catch(() => []) : [];
-      if (workspaceDir && saved.length && !quiet) {
-        if (!agreed) {
-          setStatus(`Checking your request against ${saved.length} saved example${saved.length === 1 ? "" : "s"}…`);
-          const conflicts = await findConflicts(operation, goal, goal, saved);
-          if (operation.stopped) return report;
-          if (conflicts.length) {
-            setExampleConflict({ items: conflicts, resume: () => void runMission(goal, workspaceDir, purpose, false, conflicts, drafts) });
-            setCommanderPlanLog("Waiting for your choice about the saved examples.");
-            setStepStage("idle");
-            setStatus("This request would break saved examples. Choose below whether to update them.");
-            report.outcome = "stopped";
-            return report;
-          }
-        } else {
-          await retireExamples(workspaceDir, agreed);
-          saved = saved.filter(({ id }) => !agreed.some((item) => item.id === id));
-        }
-      }
       // A linked Figma frame becomes a written spec in the mission, so every worker and reviewer builds to it.
       if (FIGMA_LINK.test(goal) && !context.mission.includes("[Figma Design]")) {
         setStatus(`Plan · ${AGENT_LABELS[commander]} is reading the Figma design…`);
@@ -2225,10 +1836,13 @@ function App() {
         context.mission = `${goal}\n\n[Figma Design]\n${spec.trim()}`;
         setStatus(`Plan · ${AGENT_LABELS[commander]} is preparing the task…`);
       }
-      const savedNote = examplesNote([...saved, ...drafts]);
-      const brief = savedNote ? `${context.mission}\n\n${savedNote}` : context.mission;
+      const brief = context.mission;
       const instructions = [
         "You are the architecture commander. Choose a direct implementation for a simple task or delegate a multi-file or mixed-stack task.",
+        "Users often describe what they want in one line. Before you plan, expand the request into what a strong product would include, by the quality bar below. " +
+          "For anything with a screen, decide one design direction: palette with hex values, fonts, layout concept, tone, and signature details. " +
+          "When delegating, put that design direction and the expected features in architecture so every worker builds the same product; when implementing directly, build to it yourself.",
+        QUALITY_RULE,
 
         `Allowed implementation agents and run settings: ${participants.map((agent) => {
           const { model, effort, fast } = operation.providers[agent];
@@ -2293,7 +1907,7 @@ function App() {
           tasks,
           () => operation.stopped,
           (task, upstream) => requestAgent(
-            operation, task.agent, `Assigned role: ${task.assignedRole}\n${FILE_RULE}\nOutput code blocks only.`,
+            operation, task.agent, `Assigned role: ${task.assignedRole}\n${QUALITY_RULE}\nFollow the design direction and features in the shared plan.\n${FILE_RULE}\nOutput code blocks only.`,
             [
               brief,
               delegation?.architecture ? `[Shared Implementation Plan]\n${delegation.architecture}` : "",
@@ -2319,9 +1933,6 @@ function App() {
       if (operation.stopped) return report;
       setWorkerTasks(tasks);
       await runAutoDeploy(context, tasks, operation);
-      if (agreed && report.outcome === "done" && context.workspaceDir && !operation.stopped) {
-        await renewExamples(operation, context, context.workspaceDir, agreed, goal);
-      }
     } catch (error) {
       if (!operation.stopped) {
         report.outcome = "failed";
@@ -2422,42 +2033,24 @@ function App() {
     }
   }
 
-  async function handleSendFeedback(taskId: number, text: string, agreed?: ExampleConflict[]) {
-    if (activeOperation.current || connectingAgent || exampleBusy) return;
+  async function handleSendFeedback(taskId: number, text: string) {
+    if (activeOperation.current || connectingAgent) return;
     const index = workerTasks.findIndex(({ id }) => id === taskId);
     const task = workerTasks[index];
     const context = lastContext.current;
     const feedback = text.trim();
     if (!task || !feedback || !context) return;
-    const workspaceDir = context.workspaceDir;
 
     context.report = newRunReport();
     context.quiet = false;
     const operation = startOperation("coding");
-    setExampleConflict(null);
     try {
       await operation.registered;
       if (operation.stopped) return;
-      // A change that contradicts a saved example would otherwise be traded off silently during repair.
-      const saved = workspaceDir ? await invoke<SavedExample[]>("load_examples", { workspaceDir }).catch(() => []) : [];
-      if (!agreed && saved.length) {
-        setStatus(`Checking your change against ${saved.length} saved example${saved.length === 1 ? "" : "s"}…`);
-        const conflicts = await findConflicts(operation, context.mission, feedback, saved);
-        if (operation.stopped) return;
-        if (conflicts.length) {
-          setExampleConflict({ items: conflicts, resume: () => void handleSendFeedback(taskId, feedback, conflicts) });
-          setStepStage("done");
-          setStatus("This change would break saved examples. Choose below whether to update them.");
-          return;
-        }
-      }
-      if (agreed && workspaceDir) await retireExamples(workspaceDir, agreed);
-      const remaining = agreed ? saved.filter(({ id }) => !agreed.some((item) => item.id === id)) : saved;
       setStatus(`Refine · ${AGENT_LABELS[task.agent]} is applying your feedback…`);
       const requestRefinement = (retryNote = "") => requestAgent(
         operation, task.agent, `Apply the feedback. ${FILE_RULE} Return only the changed file blocks.${retryNote}`,
-        [`[Original Mission]\n${context.mission}`, `[Refinement Request]\n${feedback}`, examplesNote(remaining)]
-          .filter(Boolean).join("\n\n"),
+        [`[Original Mission]\n${context.mission}`, `[Refinement Request]\n${feedback}`].join("\n\n"),
         context.workspaceDir, task.output, task.effort ?? "medium",
       );
       const updated = await requestFormattedCorrection(operation, workerTasks, index, requestRefinement);
@@ -2465,9 +2058,6 @@ function App() {
       const tasks = updated.map((item) => item.id === taskId ? { ...item, feedbackInput: "" } : item);
       setWorkerTasks(tasks);
       await runAutoDeploy(context, tasks, operation, feedback);
-      if (agreed && context.report.outcome === "done" && context.workspaceDir && !operation.stopped) {
-        await renewExamples(operation, context, context.workspaceDir, agreed, `${context.mission}\n\n[Later Change]\n${feedback}`);
-      }
     } catch (error) {
       if (!operation.stopped) showError(error);
     } finally {
@@ -2518,63 +2108,123 @@ function App() {
     if (sendChange(text)) setMission("");
   }
 
-  /** Sends a follow-up change to the worker it concerns, as a new turn of the thread. */
-  function sendChange(text: string) {
+  /**
+   * Adds a follow-up message as a new turn of the thread. The commander reads it first, since only it
+   * knows the whole plan: it answers a question itself, or hands a change to the worker that built
+   * that part. `direct` skips the commander and sends the change straight to the matching worker.
+   */
+  function sendChange(text: string, direct = false) {
     const task = taskForMessage(text);
-    if (!text || !task || activeOperation.current || connectingAgent || exampleBusy) return false;
+    if (!text || !task || activeOperation.current || connectingAgent) return false;
     setTurns((previous) => [
       ...previous.map((turn, index) => index === previous.length - 1 ? { ...turn, summary: status } : turn),
       { text },
     ]);
-    void handleSendFeedback(task.id, text);
+    void (direct ? handleSendFeedback(task.id, text) : handleFollowUp(text));
     return true;
+  }
+
+  /** Asks the commander whether a follow-up is a question or a change; null when it was stopped or failed. */
+  async function routeFollowUp(text: string): Promise<FollowUp | null> {
+    const context = lastContext.current;
+    if (!context) return null;
+    const operation = startOperation("planning");
+    setStatus(`Reply · ${AGENT_LABELS[commander]} is reading your message…`);
+    try {
+      await operation.registered;
+      if (operation.stopped) return null;
+      const earlier = turns.slice(1).filter(({ reply }) => reply).map(({ text: asked, reply }) => `User: ${asked}\nCommander: ${reply}`);
+      const reply = await requestAgent(
+        operation, commander, FOLLOWUP_RULE,
+        [
+          `[Original Mission]\n${context.mission}`,
+          `[Plan]\n${commanderPlanLog.slice(0, 12000)}`,
+          `[Tasks]\n${JSON.stringify(workerTasks.map(({ id, agent, assignedRole, output }) => ({ task_id: id, agent, role: assignedRole, output: output.slice(0, 12000) })))}`,
+          earlier.length ? `[Earlier Questions]\n${earlier.join("\n\n")}` : "",
+          `[Message]\n${text}`,
+        ].filter(Boolean).join("\n\n"),
+        context.workspaceDir, null, "low",
+      );
+      if (operation.stopped) return null;
+      return parseFollowUp(reply, workerTasks.map(({ id }) => id));
+    } catch (error) {
+      if (!operation.stopped) showError(error, "The commander could not read your message.");
+      return null;
+    } finally {
+      finishOperation(operation);
+    }
+  }
+
+  async function handleFollowUp(text: string) {
+    const route = await routeFollowUp(text);
+    if (!route) return;
+    if (route.mode === "answer") {
+      setTurns((previous) => previous.map((turn, index) =>
+        index === previous.length - 1 ? { ...turn, reply: route.answer, replyFrom: commander } : turn));
+      setStepStage("done");
+      setStatus(`${AGENT_LABELS[commander]} answered your question.`);
+      return;
+    }
+    if (route.mode === "change") {
+      const instruction = route.instruction && route.instruction !== text ? `${text}\n\n[Commander's Instruction]\n${route.instruction}` : text;
+      await handleSendFeedback(route.taskId, instruction);
+      return;
+    }
+    await handleSendFeedback(taskForMessage(text).id, text);
   }
 
   /** Takes back one earlier change while keeping every change made before and after it. */
   function undoChange(change: string) {
-    sendChange(`Undo the earlier change "${change}" and keep every other change.`);
+    sendChange(`Undo the earlier change "${change}" and keep every other change.`, true);
   }
+
+  const folderName = workspacePath.trim().replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? "";
 
   const composer = (
     <>
-      {isHome && (
-        <div className="feedback-bar">
-          <label htmlFor="workspace-path">Workspace</label>
-          <input
-            id="workspace-path"
-            className="feedback-input"
-            type="text"
-            placeholder="Existing folder path or leave blank for a new workspace"
-            value={workspacePath}
-            onChange={(event) => setWorkspacePath(event.target.value)}
-            disabled={isRunning || pickingWorkspace}
-          />
-          <button className="btn" onClick={handlePickWorkspace} disabled={isRunning || pickingWorkspace}>
-            Browse
-          </button>
-        </div>
-      )}
       <div className="mission-box">
-        <textarea
-          className="mission-input"
-          rows={2}
-          placeholder={canRefine ? "Describe a change to this result" : "Describe the software change or 3D asset you want to build."}
-          value={mission}
-          onChange={(e) => setMission(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !isRunning) {
-              e.preventDefault();
-              handleComposerSend();
-            }
-          }}
-        />
-        <div className="team-anchor" ref={teamAnchor}>
-          <button type="button" className="btn team-button" aria-expanded={teamOpen} disabled={isRunning}
-            title="Choose the commander and workers" onClick={() => setTeamOpen((open) => !open)}>
-            Team · {teamSummary}
+        <div className="composer-options" ref={teamAnchor}>
+          <button type="button" className="composer-plus" aria-label="Options" aria-expanded={teamOpen} disabled={isRunning}
+            title={`Folder, team, and speed · ${teamSummary}`} onClick={() => setTeamOpen((open) => !open)}>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+              <line x1="8" y1="3" x2="8" y2="13" />
+              <line x1="3" y1="8" x2="13" y2="8" />
+            </svg>
           </button>
           {teamOpen && (
-            <div className="team-menu" role="group" aria-label="AI team">
+            <div className="team-menu composer-menu" role="group" aria-label="Run options">
+              {isHome && (
+                <>
+                  <span className="team-row-label">Folder</span>
+                  <div className="composer-folder">
+                    <input
+                      id="workspace-path"
+                      className="feedback-input"
+                      type="text"
+                      aria-label="Workspace folder"
+                      placeholder="New folder"
+                      value={workspacePath}
+                      onChange={(event) => setWorkspacePath(event.target.value)}
+                      disabled={isRunning || pickingWorkspace}
+                    />
+                    <button type="button" className="btn" onClick={handlePickWorkspace} disabled={isRunning || pickingWorkspace}>
+                      Browse
+                    </button>
+                  </div>
+                </>
+              )}
+              <span className="team-row-label" id="run-speed">Speed</span>
+              <div className="team-options speed-options" role="radiogroup" aria-labelledby="run-speed">
+                {(["fast", "quality"] as const).map((choice) => (
+                  <button key={choice} type="button" role="radio" aria-checked={speed === choice} className="team-option" disabled={isRunning}
+                    title={choice === "fast"
+                      ? "Fast: no code cross-review, one review round, and lighter effort, for a quicker result"
+                      : "Quality: a second agent reads the code, up to three review rounds and the effort each task needs"}
+                    onClick={() => setSpeed(choice)}>
+                    {choice === "fast" ? "Fast" : "Quality"}
+                  </button>
+                ))}
+              </div>
               <span className="team-row-label" id="team-commander">Commander</span>
               <div className="team-options" role="radiogroup" aria-labelledby="team-commander">
                 {ALL_AGENTS.map((agent) => (
@@ -2599,16 +2249,33 @@ function App() {
             </div>
           )}
         </div>
-        <div className="speed-toggle" role="group" aria-label="Speed or quality">
-          {(["fast", "quality"] as const).map((choice) => (
-            <button key={choice} type="button" aria-pressed={speed === choice} disabled={isRunning}
-              title={choice === "fast"
-                ? "Fast: no code cross-review, one review round, and lighter effort, for a quicker result"
-                : "Quality: a second agent reads the code, up to three review rounds and the effort each task needs"}
-              onClick={() => setSpeed(choice)}>
-              {choice === "fast" ? "Fast" : "Quality"}
-            </button>
-          ))}
+        <div className="composer-main">
+          {(folderName || speed === "fast") && (
+            <div className="composer-chips">
+              {folderName && (
+                <span className="composer-chip" title={workspacePath}>
+                  {folderName}
+                  {isHome && !isRunning && (
+                    <button type="button" aria-label="Use a new folder instead" onClick={() => setWorkspacePath("")}>×</button>
+                  )}
+                </span>
+              )}
+              {speed === "fast" && <span className="composer-chip">Fast</span>}
+            </div>
+          )}
+          <textarea
+            className="mission-input"
+            rows={2}
+            placeholder={canRefine ? "Describe a change to this result" : "Describe the software change or 3D asset you want to build."}
+            value={mission}
+            onChange={(e) => setMission(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !isRunning) {
+                e.preventDefault();
+                handleComposerSend();
+              }
+            }}
+          />
         </div>
         {!isRunning ? (
           <button className="btn btn-primary mission-submit" onClick={handleComposerSend}
@@ -2621,77 +2288,12 @@ function App() {
           </button>
         )}
       </div>
-      {isHome && (
-        <div className="draft-examples">
-          {!draftOpen && draftExamples.length === 0 ? (
-            <button type="button" className="draft-toggle" onClick={() => setDraftOpen(true)}>
-              + Add examples that must work <span>(optional)</span>
-            </button>
-          ) : (
-            <div className="draft-panel">
-              <div className="draft-header">
-                <span>Examples that must work · Triduo checks the result against them and fixes it until they pass</span>
-                <button type="button" className="btn" disabled={!mission.trim() || suggesting || isRunning}
-                  title={mission.trim() ? "Suggest examples from your request" : "Describe what to build first"}
-                  onClick={() => void suggestExamples()}>
-                  {suggesting ? "Suggesting…" : "Suggest examples"}
-                </button>
-              </div>
-              {draftExamples.length > 0 && (
-                <ul className="example-list">
-                  {draftExamples.map((draft, index) => (
-                    <li key={`${index}-${draft.steps}`} className="example-item">
-                      <span className="example-status" aria-hidden="true">•</span>
-                      <div className="example-text">
-                        <span>When {draft.steps}</span>
-                        <span className="example-expect">Expect {draft.expect}</span>
-                      </div>
-                      <button type="button" className="library-delete" aria-label={`Remove the example: when ${draft.steps}`}
-                        onClick={() => setDraftExamples((drafts) => drafts.filter((_, at) => at !== index))}>
-                        ×
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              )}
-              {suggestions.length > 0 && (
-                <div className="draft-suggestions">
-                  {suggestions.map((suggestion, index) => (
-                    <button type="button" key={`${index}-${suggestion.steps}`} className="example-chip"
-                      onClick={() => {
-                        setDraftExamples((drafts) => [...drafts, suggestion]);
-                        setSuggestions((items) => items.filter((_, at) => at !== index));
-                      }}>
-                      + When {suggestion.steps} → {suggestion.expect}
-                    </button>
-                  ))}
-                  {suggestions.length > 1 && (
-                    <button type="button" className="example-chip"
-                      onClick={() => { setDraftExamples((drafts) => [...drafts, ...suggestions]); setSuggestions([]); }}>
-                      Add all
-                    </button>
-                  )}
-                </div>
-              )}
-              <div className="example-form" onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); addDraftExample(); }
-              }}>
-                <input className="feedback-input" type="text" aria-label="What the user does" placeholder="When I… (order 3 cakes at 4,000 won each)"
-                  value={draftSteps} onChange={(event) => setDraftSteps(event.target.value)} />
-                <input className="feedback-input" type="text" aria-label="What should happen" placeholder="I should see… (a total of 12,000 won)"
-                  value={draftExpect} onChange={(event) => setDraftExpect(event.target.value)} />
-                <button type="button" className="btn" disabled={!draftSteps.trim() || !draftExpect.trim()} onClick={addDraftExample}>Add</button>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
     </>
   );
 
   return (
     <div className="app-shell">
-      <header className="topbar">
+      <header className={`topbar${IS_MAC ? " mac" : ""}`} data-tauri-drag-region>
         <div className="brand-group">
           <button type="button" className="win-btn sidebar-toggle" aria-label={sidebarOpen ? "Hide the sidebar" : "Show the sidebar"}
             aria-expanded={sidebarOpen} onClick={() => setSidebarOpen((open) => !open)}>
@@ -2728,7 +2330,7 @@ function App() {
         </div>
 
         <div className="topbar-actions">
-          <div className="win-controls">
+          {!IS_MAC && <div className="win-controls">
             <button
               className="win-btn"
               onClick={() => invoke("window_control", { action: "minimize" })}
@@ -2757,7 +2359,7 @@ function App() {
                 <line x1="9.5" y1="2.5" x2="2.5" y2="9.5" />
               </svg>
             </button>
-          </div>
+          </div>}
         </div>
       </header>
 
@@ -3092,7 +2694,13 @@ function App() {
                   {turns.map((turn, index) => (
                     <div key={index} className="thread-turn">
                       <div className="user-bubble">{turn.text}</div>
-                      {index > 0 && canRefine && !turn.text.startsWith("Undo the earlier change") && (
+                      {turn.reply && (
+                        <div className="commander-reply">
+                          <span className="commander-reply-from">{AGENT_LABELS[turn.replyFrom ?? commander]} · Commander</span>
+                          {turn.reply}
+                        </div>
+                      )}
+                      {index > 0 && canRefine && !turn.reply && !turn.text.startsWith("Undo the earlier change") && (
                         <button type="button" className="turn-undo" onClick={() => undoChange(turn.text)}>Undo this change</button>
                       )}
                       {index < turns.length - 1 && turn.summary && <p className="turn-summary">{turn.summary}</p>}
@@ -3128,32 +2736,6 @@ function App() {
                       {isRunning ? `${formatDuration(elapsed)} so far` : totalSeconds !== null ? `Took ${formatDuration(totalSeconds)}` : ""}
                     </p>
                   </section>
-                {exampleConflict && (
-                  <section className="conflict-card" role="alert" aria-labelledby="conflict-heading">
-                    <h2 id="conflict-heading">
-                      This change would break {exampleConflict.items.length === 1 ? "a saved example" : `${exampleConflict.items.length} saved examples`}
-                    </h2>
-                    <ul>
-                      {exampleConflict.items.map((item) => (
-                        <li key={item.id}>
-                          <span>When {item.steps}</span>
-                          <span className="conflict-change">
-                            Expected {item.oldExpect}{item.expect ? ` → would become ${item.expect}` : ""}
-                          </span>
-                          {item.reason && <span className="conflict-reason">{item.reason}</span>}
-                        </li>
-                      ))}
-                    </ul>
-                    <div className="conflict-actions">
-                      <button type="button" className="btn btn-primary" onClick={() => void resolveConflict(true)}>
-                        Update the examples and apply the change
-                      </button>
-                      <button type="button" className="btn" onClick={() => void resolveConflict(false)}>
-                        Keep the examples, skip the change
-                      </button>
-                    </div>
-                  </section>
-                )}
                 {(deployArtifacts.length > 0 || deployErrorLog || reviewWarnings.length > 0) && (
                   <section className="results-card" aria-labelledby="results-heading">
                     <div className="results-header">
@@ -3248,67 +2830,6 @@ function App() {
                     )}
                   </section>
                 )}
-
-                {outputDir && !assetMeta && !isBlenderRun && (
-                  <section className="examples-card" aria-labelledby="examples-heading">
-                    <div className="results-header">
-                      <div>
-                        <h2 id="examples-heading">Saved examples</h2>
-                        <p className="result-meta">
-                          Show Triduo what must always work. It replays each example on the page after every change and fixes any change that breaks one.
-                        </p>
-                      </div>
-                      {examples.length > 0 && (
-                        <button type="button" className="btn" disabled={isRunning || exampleBusy} onClick={() => void checkAllExamples()}>
-                          Check all
-                        </button>
-                      )}
-                    </div>
-                    {examples.length > 0 && (
-                      <ul className="example-list">
-                        {examples.map((example) => (
-                          <li key={example.id} className={`example-item${example.last ? (example.last.pass ? " pass" : " fail") : ""}`}>
-                            <span className="example-status" aria-label={example.last ? (example.last.pass ? "Passes" : "Fails") : "Not checked yet"}>
-                              {example.last ? (example.last.pass ? "✓" : "✗") : "–"}
-                            </span>
-                            <div className="example-text">
-                              <span>When {example.steps}</span>
-                              <span className="example-expect">Expect {example.expect}</span>
-                              {example.last && !example.last.pass && (
-                                <span className="example-actual">Found {example.last.actual || "a different result"}</span>
-                              )}
-                            </div>
-                            <button type="button" className="library-delete" aria-label={`Delete the example: when ${example.steps}`}
-                              disabled={isRunning || exampleBusy} onClick={() => void deleteExample(example.id)}>
-                              ×
-                            </button>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                    {pendingExample && (
-                      <div className="result-warning" role="alert">
-                        <strong>This example does not match your original request.</strong> {pendingExample.reason}
-                        <span className="example-pending">When {pendingExample.example.steps} → expect {pendingExample.example.expect}</span>
-                        <div className="conflict-actions">
-                          <button type="button" className="btn" onClick={() => void keepPendingExample()}>Save it anyway</button>
-                          <button type="button" className="btn" onClick={() => setPendingExample(null)}>Discard</button>
-                        </div>
-                      </div>
-                    )}
-                    <form className="example-form" onSubmit={(event) => { event.preventDefault(); void addExample(); }}>
-                      <input className="feedback-input" type="text" aria-label="What the user does" placeholder="When I… (order 3 cakes at 4,000 won each)"
-                        value={exampleSteps} onChange={(event) => setExampleSteps(event.target.value)} disabled={exampleBusy} />
-                      <input className="feedback-input" type="text" aria-label="What should happen" placeholder="I should see… (a total of 12,000 won)"
-                        value={exampleExpect} onChange={(event) => setExampleExpect(event.target.value)} disabled={exampleBusy} />
-                      <button type="submit" className="btn btn-primary" disabled={isRunning || exampleBusy || !exampleSteps.trim() || !exampleExpect.trim()}>
-                        {exampleBusy ? "Checking…" : "Save example"}
-                      </button>
-                    </form>
-                  </section>
-                )}
-
-
 
                 {hasStarted && (
                   <details className="code-details">
