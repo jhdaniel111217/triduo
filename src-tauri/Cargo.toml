@@ -1,8 +1,10 @@
 [package]
 name = "Triduo"
 version = "0.1.4"
-description = "A Tauri App"
-authors = ["you"]
+description = "Three AIs, one finished project"
+authors = ["The Triduo Authors"]
+license = "Apache-2.0"
+repository = "https://github.com/jhdaniel111217/triduo"
 edition = "2021"
 
 [lib]

@@ -1,7 +1,53 @@
-# Tauri + React + Typescript
+# Triduo
 
-This template should help get you started developing with Tauri, React and Typescript in Vite.
+**Three AIs. One finished project.**
 
-## Recommended IDE Setup
+Describe what you want, and Triduo puts Gemini, ChatGPT, and Claude on one team.
+A commander AI plans the work and splits it up, the other AIs build their parts at
+the same time, and Triduo tests the result and fixes what breaks until it works.
 
-- [VS Code](https://code.visualstudio.com/) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
+## How it works
+
+1. **Plan** – the commander reads your request, splits it into parts, and decides how they fit together.
+2. **Build together** – each AI builds its part in parallel.
+3. **Check for real** – Triduo runs tests, opens web pages in a browser, and renders 3D scenes in Blender, then an AI reviews the result.
+4. **Fix until it works** – errors go back to the AI that wrote the code; if it gets stuck, another AI takes over.
+
+After a run you can ask the commander why something was built the way it was, or ask for a change.
+
+## Features
+
+- **Your AI accounts, no API keys** – sign in with the Gemini, ChatGPT, or Claude accounts you already use. One, two, or all three.
+- **Blender 3D, checked by eye** – GLB, FBX, and .blend output, rendered and reviewed before you see it.
+- **Web apps tested in a browser** – pages are opened, screenshotted, and checked for errors and layout.
+- **Fast or Quality** – Quality adds a code review by a second AI and extra rounds of visual review.
+- **Your files stay on your computer** – projects are written to a local folder.
+
+## Download
+
+Installers are on the [releases page](https://github.com/jhdaniel111217/triduo-releases/releases) and at [triduo.dev](https://triduo.dev).
+
+Requirements: a Gemini, ChatGPT, or Claude account (Claude needs a paid plan); Blender for 3D, Node.js for web apps.
+
+## Build from source
+
+Triduo is a [Tauri 2](https://tauri.app) app (Rust + React + TypeScript).
+
+```bash
+# prerequisites: Node.js 20+, Rust (stable), and the Tauri system dependencies
+npm install
+npm run tauri dev     # run in development
+npm run tauri build   # build an installer
+```
+
+The app lives in `src/` (React UI) and `src-tauri/` (Rust backend). The homepage is in `website/`.
+
+## Contributing
+
+Issues and pull requests are welcome. Please open an issue first for large changes.
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).
+
+Gemini, ChatGPT, and Claude are trademarks of their respective owners. Triduo is not affiliated with them.
