@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Triduo · Three AIs, one finished project</title>
-  <meta name="description" content="Triduo puts Gemini, ChatGPT, and Claude on one team. They plan, build, check, and fix web apps, software, and Blender 3D models on your PC.">
+  <meta name="description" content="Triduo is a free, open-source desktop app that puts Gemini, ChatGPT, and Claude on one team. They plan, build, check, and fix web apps, software, and Blender 3D models on your computer.">
   <meta property="og:title" content="Triduo · Three AIs, one finished project">
-  <meta property="og:description" content="Gemini, ChatGPT, and Claude plan, build, check, and fix your project together.">
+  <meta property="og:description" content="Gemini, ChatGPT, and Claude plan, build, check, and fix your project together. Free and open source for macOS and Windows.">
   <link rel="canonical" href="https://triduo.dev/">
   <meta property="og:url" content="https://triduo.dev/">
   <link rel="icon" href="icon.png">
@@ -14,29 +14,37 @@
 </head>
 <body>
   <header class="nav">
-    <a class="brand" href="#top"><img src="icon.png" alt="" width="26" height="26">Triduo</a>
+    <a class="brand" href="#top" aria-label="Triduo home">
+      <img src="icon.png" alt="" width="24" height="24">
+      <span class="wordmark" aria-hidden="true">tr<span class="wm-i">ı<svg viewBox="0 0 10 9"><circle cx="5" cy="2.2" r="2.2"/><circle cx="2" cy="7" r="1.7"/><circle cx="8" cy="7" r="1.7"/></svg></span>duo</span>
+    </a>
     <nav aria-label="Sections">
       <a href="#how">How it works</a>
       <a href="#features">Features</a>
+      <a href="#open-source">Open source</a>
       <a href="#download">Download</a>
+      <a class="nav-github" href="https://github.com/jhdaniel111217/triduo">GitHub</a>
     </nav>
   </header>
 
   <main id="top">
     <section class="hero">
       <div class="hero-text">
-        <p class="eyebrow">Gemini · ChatGPT · Claude</p>
+        <p class="eyebrow"><i class="c1"></i><i class="c2"></i><i class="c3"></i>Gemini · ChatGPT · Claude</p>
         <h1>Three AIs.<br>One finished project.</h1>
-        <p class="lead">Describe what you want. Triduo puts Gemini, ChatGPT, and Claude on one team: they split the work, build it at the same time, test the result, and fix what breaks until it works.</p>
+        <p class="lead">Describe what you want in one line. Triduo puts Gemini, ChatGPT, and Claude on one team: they split the work, build it at the same time, test the result, and fix what breaks until it works.</p>
         <div class="cta-row">
-          <a class="btn primary" href="https://github.com/jhdaniel111217/triduo-releases/releases/latest/download/Triduo_x64-setup.exe">Download for Windows</a>
-          <a class="btn" href="#how">See how it works</a>
+          <a class="btn primary" data-os="mac" href="https://github.com/jhdaniel111217/triduo-releases/releases/latest/download/Triduo_aarch64.dmg">Download for macOS</a>
+          <a class="btn" data-os="windows" href="https://github.com/jhdaniel111217/triduo-releases/releases/latest/download/Triduo_x64-setup.exe">Download for Windows</a>
         </div>
-        <p class="fine">Free · Windows 10 and 11 · Uses the AI accounts you already have</p>
+        <p class="fine">Free and open source · macOS (Apple silicon) and Windows 10/11 · Uses the AI accounts you already have</p>
       </div>
 
       <div class="app-window" aria-hidden="true">
-        <div class="app-bar"><span></span><span></span><span></span><b>TRIDUO</b></div>
+        <div class="app-bar">
+          <span class="light r"></span><span class="light y"></span><span class="light g"></span>
+          <b class="wordmark">tr<span class="wm-i">ı<svg viewBox="0 0 10 9"><circle cx="5" cy="2.2" r="2.2"/><circle cx="2" cy="7" r="1.7"/><circle cx="8" cy="7" r="1.7"/></svg></span>duo</b>
+        </div>
         <div class="app-body">
           <div class="bubble">Build a cliffside villa with an infinity pool, as a 3D scene</div>
           <div class="progress">
@@ -52,7 +60,11 @@
             </ul>
             <p class="time">9m 41s so far</p>
           </div>
-          <div class="composer"><span>Describe a change to this result</span><b>Send</b></div>
+          <div class="composer">
+            <span class="plus">+</span>
+            <span class="placeholder">Describe a change to this result</span>
+            <b class="send">↑</b>
+          </div>
         </div>
       </div>
     </section>
@@ -107,18 +119,37 @@
           <p>Fast gives you a good result quickly. Quality adds a code review by a second AI and up to three rounds of visual review.</p>
         </article>
         <article>
-          <h3>Your files stay on your PC</h3>
+          <h3>Your files stay on your computer</h3>
           <p>Projects are written to a folder on your computer. Triduo updates itself when a new version is out.</p>
         </article>
       </div>
     </section>
 
+    <section id="open-source" class="open-source">
+      <div>
+        <h2>Open source, top to bottom</h2>
+        <p>Triduo is licensed under Apache 2.0. Read how the commander plans, change how the team works, or build your own version. Issues and pull requests are welcome.</p>
+        <div class="cta-row">
+          <a class="btn" href="https://github.com/jhdaniel111217/triduo">View on GitHub</a>
+          <a class="btn ghost" href="https://github.com/jhdaniel111217/triduo/blob/master/LICENSE">Apache 2.0 license</a>
+        </div>
+      </div>
+      <pre class="terminal" aria-label="Build Triduo from source"><span class="dim"># build from source</span>
+git clone https://github.com/jhdaniel111217/triduo
+cd triduo
+npm install
+npm run tauri dev</pre>
+    </section>
+
     <section id="download" class="download">
       <h2>Try Triduo</h2>
-      <p>Download the installer, sign in to at least one AI, and describe your first project.</p>
-      <a class="btn primary" href="https://github.com/jhdaniel111217/triduo-releases/releases/latest/download/Triduo_x64-setup.exe">Download for Windows</a>
+      <p>Download the app, sign in to at least one AI, and describe your first project.</p>
+      <div class="cta-row center">
+        <a class="btn primary" data-os="mac" href="https://github.com/jhdaniel111217/triduo-releases/releases/latest/download/Triduo_aarch64.dmg">Download for macOS</a>
+        <a class="btn" data-os="windows" href="https://github.com/jhdaniel111217/triduo-releases/releases/latest/download/Triduo_x64-setup.exe">Download for Windows</a>
+      </div>
       <ul class="needs">
-        <li>Windows 10 or 11</li>
+        <li>macOS on Apple silicon, or Windows 10 or 11</li>
         <li>A Gemini, ChatGPT, or Claude account (Claude needs a paid plan)</li>
         <li>Blender for 3D models, Node.js for web apps. Triduo tells you if one is missing.</li>
       </ul>
@@ -127,8 +158,23 @@
   </main>
 
   <footer class="footer">
-    <span>© 2026 Triduo</span>
+    <span>© 2026 Triduo · <a href="https://github.com/jhdaniel111217/triduo">GitHub</a> · Apache 2.0</span>
     <span>Gemini, ChatGPT, and Claude are trademarks of their owners. Triduo is not affiliated with them.</span>
   </footer>
+
+  <script>
+    // Put the download for this visitor's system first.
+    if (/Windows/i.test(navigator.userAgent)) {
+      document.querySelectorAll(".cta-row").forEach((row) => {
+        const mac = row.querySelector('[data-os="mac"]');
+        const win = row.querySelector('[data-os="windows"]');
+        if (mac && win) {
+          mac.classList.remove("primary");
+          win.classList.add("primary");
+          row.insertBefore(win, mac);
+        }
+      });
+    }
+  </script>
 </body>
 </html>

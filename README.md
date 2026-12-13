@@ -1,3 +1,5 @@
+<p align="center"><img src="website/icon.png" width="96" alt="Triduo"></p>
+
 # Triduo
 
 **Three AIs. One finished project.**
@@ -25,9 +27,14 @@ After a run you can ask the commander why something was built the way it was, or
 
 ## Download
 
-Installers are on the [releases page](https://github.com/jhdaniel111217/triduo-releases/releases) and at [triduo.dev](https://triduo.dev).
+- [Download for macOS](https://github.com/jhdaniel111217/triduo-releases/releases/latest/download/Triduo_aarch64.dmg) (Apple silicon)
+- [Download for Windows](https://github.com/jhdaniel111217/triduo-releases/releases/latest/download/Triduo_x64-setup.exe) (Windows 10 and 11)
+
+All versions are on the [releases page](https://github.com/jhdaniel111217/triduo-releases/releases) and at [triduo.dev](https://triduo.dev).
 
 Requirements: a Gemini, ChatGPT, or Claude account (Claude needs a paid plan); Blender for 3D, Node.js for web apps.
+
+The macOS build is not notarized yet, so the first time you open it, right-click Triduo in Applications and choose Open.
 
 ## Build from source
 
