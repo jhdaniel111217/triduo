@@ -1,6 +1,6 @@
 [package]
 name = "Triduo"
-version = "0.1.4"
+version = "0.2.0"
 description = "Three AIs, one finished project"
 authors = ["The Triduo Authors"]
 license = "Apache-2.0"
