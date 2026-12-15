@@ -19,7 +19,7 @@ After a run you can ask the commander why something was built the way it was, or
 
 ## Features
 
-- **Your AI accounts, no API keys** – sign in with the Gemini, ChatGPT, or Claude accounts you already use. One, two, or all three.
+- **Uses the official AI tools** – Triduo runs Claude Code, Codex, and Google's Antigravity server on your computer. You sign in through each provider's own flow, and Triduo doesn't read or store your AI account login.
 - **Blender 3D, checked by eye** – GLB, FBX, and .blend output, rendered and reviewed before you see it.
 - **Web apps tested in a browser** – pages are opened, screenshotted, and checked for errors and layout.
 - **Fast or Quality** – Quality adds a code review by a second AI and extra rounds of visual review.
@@ -34,7 +34,7 @@ All versions are on the [releases page](https://github.com/jhdaniel111217/triduo
 
 Requirements: a Gemini, ChatGPT, or Claude account (Claude needs a paid plan); Blender for 3D, Node.js for web apps.
 
-The macOS build is not notarized yet, so the first time you open it, right-click Triduo in Applications and choose Open.
+The macOS build is not notarized yet. If macOS blocks it, open System Settings → Privacy & Security and click "Open Anyway".
 
 ## Good to know
 
